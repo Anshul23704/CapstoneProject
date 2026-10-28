@@ -1,9 +1,33 @@
-# Large/generated folders
+# Large/generated folders & videos
 input/
 output/
 models/
+model_checkpoint/
+trocr_integration_package/model_checkpoint/
 debug_plate_crops/
 dataset/
+scratch/
+*.mp4
+*.MP4
+*.avi
+*.mov
+*.mkv
+
+# Node & Frontend dependencies/builds
+node_modules/
+**/node_modules/
+frontend/build/
+build/
+
+# Model weights
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.engine
+*.weights
+*.h5
 
 # Virtual Environment
 .venv/
@@ -11,25 +35,27 @@ venv/
 env/
 ENV/
 
-# Python cache & bytecode
+# Python cache, databases & bytecode
 __pycache__/
 *.py[cod]
 *$py.class
-
-# Model weights
-*.pt
-*.onnx
-*.engine
+*.db
+*.sqlite
+*.db-journal
 
 # OS & Editor files
 .DS_Store
 .vscode/
+.idea/
 tempCodeRunnerFile.py
-# Large archives
 *.zip
+*.tar.gz
 
 # Markdown files
 *.md
 !OCR_Model_Training_Context.md
 !README.md
 !CustomOCRDetails.md
+!evaluation/README.md
+!frontend/README.md
+

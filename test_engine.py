@@ -21,8 +21,17 @@ def run_verification():
     print("TrOCR Inference Engine Self-Verification Test")
     print("=" * 60)
 
-    model_dir = PACKAGE_DIR / "model_checkpoint"
-    sample_dir = PACKAGE_DIR / "sample_crops"
+    try:
+        import config
+        model_dir = Path(config.TROCR_MODEL_PATH)
+        sample_dir = Path(config.SAMPLE_CROPS_DIR)
+        target_device = config.DEVICE
+        use_fp16 = config.TROCR_USE_FP16
+    except Exception:
+        model_dir = PACKAGE_DIR / "model_checkpoint"
+        sample_dir = PACKAGE_DIR / "sample_crops"
+        target_device = None
+        use_fp16 = True
 
     if not model_dir.exists():
         print(f"Error: Model checkpoint directory not found at: {model_dir}")
@@ -30,7 +39,7 @@ def run_verification():
 
     print(f"[1/4] Loading model from: {model_dir}")
     t0 = time.time()
-    engine = TrOCRInferenceEngine(model_path=str(model_dir), use_fp16=True)
+    engine = TrOCRInferenceEngine(model_path=str(model_dir), device=target_device, use_fp16=use_fp16)
     load_time = time.time() - t0
     print(f"      Model loaded successfully on {engine.device} (FP16: {engine.use_fp16}) in {load_time:.2f}s")
 

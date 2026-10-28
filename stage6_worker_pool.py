@@ -19,7 +19,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-import config
+import config as pipeline_config
 from ocr_engine.trocr_engine import TrOCRInferenceEngine
 from plate_utils import (
     clean_ocr_text,
@@ -97,17 +97,18 @@ class RecognitionResult:
 
 @dataclass
 class WorkerConfig:
-    plate_padding:       int   = config.PLATE_PADDING
-    use_gpu:             bool  = (config.DEVICE in ("cuda", "mps"))
-    upscale_factor:      float = config.PLATE_UPSCALE_FACTOR
-    blur_threshold:      float = config.BLUR_THRESHOLD
+    plate_padding:       int   = pipeline_config.PLATE_PADDING
+    use_gpu:             bool  = (pipeline_config.DEVICE in ("cuda", "mps"))
+    upscale_factor:      float = pipeline_config.PLATE_UPSCALE_FACTOR
+    blur_threshold:      float = pipeline_config.BLUR_THRESHOLD
     save_crops:          bool  = True
     crops_dir:           Optional[str] = None
     high_conf_crops_dir: Optional[str] = None
     partial_crops_dir:   Optional[str] = None
-    high_conf_threshold: float = config.HIGH_CONF_CROP_THRESHOLD
-    trocr_model_path:    str   = config.TROCR_MODEL_PATH
-    min_conf:            float = config.TROCR_MIN_CONF_THRESHOLD
+    high_conf_threshold: float = pipeline_config.HIGH_CONF_CROP_THRESHOLD
+    trocr_model_path:    str   = pipeline_config.TROCR_MODEL_PATH
+    min_conf:            float = pipeline_config.TROCR_MIN_CONF_THRESHOLD
+    use_fp16:            bool  = pipeline_config.TROCR_USE_FP16
 
 
 class Worker(threading.Thread):
@@ -119,11 +120,11 @@ class Worker(threading.Thread):
         self.cfg      = config or config_obj or WorkerConfig()
 
         logger.info("Worker init: loading TrOCR engine (model=%s, device=%s)",
-                    self.cfg.trocr_model_path, config.DEVICE if hasattr(config, "DEVICE") else "auto")
+                    self.cfg.trocr_model_path, pipeline_config.DEVICE)
         self.engine = TrOCRInferenceEngine(
             model_path=self.cfg.trocr_model_path,
-            device=config.DEVICE,
-            use_fp16=True,
+            device=pipeline_config.DEVICE,
+            use_fp16=self.cfg.use_fp16,
         )
 
     def run(self) -> None:
@@ -219,19 +220,17 @@ class Worker(threading.Thread):
                 # Save enhanced crop and comparison context image
                 if self.cfg.save_crops and (self.cfg.crops_dir or self.cfg.high_conf_crops_dir):
                     try:
-                        target_dir = self.cfg.high_conf_crops_dir if (
-                            f_text and f_conf >= self.cfg.high_conf_threshold and self.cfg.high_conf_crops_dir
-                        ) else self.cfg.crops_dir
+                        dirs_to_save = []
+                        if self.cfg.crops_dir:
+                            dirs_to_save.append(self.cfg.crops_dir)
+                        if f_text and f_conf >= self.cfg.high_conf_threshold and self.cfg.high_conf_crops_dir:
+                            if self.cfg.high_conf_crops_dir not in dirs_to_save:
+                                dirs_to_save.append(self.cfg.high_conf_crops_dir)
 
-                        if target_dir:
-                            os.makedirs(target_dir, exist_ok=True)
+                        if dirs_to_save:
                             prefix = f"track_{job.track_id:03d}_frame_{frame_entry.frame_idx:04d}"
-                            
-                            # Save plate image (and backwards-compatible _plate_bilateral.png)
-                            cv2.imwrite(os.path.join(target_dir, f"{prefix}_plate.png"), plate_crop)
-                            cv2.imwrite(os.path.join(target_dir, f"{prefix}_plate_bilateral.png"), plate_crop)
-
                             roi = frame_entry.full_frame
+                            context_img = None
                             if roi is not None and roi.size > 0:
                                 context_img = roi.copy()
                                 ox, oy = frame_entry.roi_offset
@@ -245,7 +244,14 @@ class Worker(threading.Thread):
                                 lbl = f"TrOCR: {f_text} ({f_conf:.2f})" if f_text else "No Plate Detected"
                                 cv2.putText(context_img, lbl, (lx1, max(18, ly1 - 18)),
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
-                                cv2.imwrite(os.path.join(target_dir, f"{prefix}_context.png"), context_img)
+
+                            for target_dir in dirs_to_save:
+                                os.makedirs(target_dir, exist_ok=True)
+                                # Save plate image (and backwards-compatible _plate_bilateral.png)
+                                cv2.imwrite(os.path.join(target_dir, f"{prefix}_plate.png"), plate_crop)
+                                cv2.imwrite(os.path.join(target_dir, f"{prefix}_plate_bilateral.png"), plate_crop)
+                                if context_img is not None:
+                                    cv2.imwrite(os.path.join(target_dir, f"{prefix}_context.png"), context_img)
                     except Exception as exc:
                         logger.debug("Failed saving crop image: %s", exc)
 
@@ -294,7 +300,7 @@ class Worker(threading.Thread):
         if lx2 <= lx1 or ly2 <= ly1:
             return None
 
-        p = config.PLATE_PADDING
+        p = pipeline_config.PLATE_PADDING
         lx1 = max(0, lx1 - p); ly1 = max(0, ly1 - p)
         lx2 = min(rw, lx2 + p); ly2 = min(rh, ly2 + p)
 
@@ -304,7 +310,7 @@ class Worker(threading.Thread):
 class WorkerPoolStage:
 
     def __init__(self, job_q: Queue, result_q: Queue,
-                 num_workers: int = config.NUM_WORKERS, config: WorkerConfig = None, config_obj: WorkerConfig = None):
+                 num_workers: int = pipeline_config.NUM_WORKERS, config: WorkerConfig = None, config_obj: WorkerConfig = None):
         self.job_q    = job_q
         self.result_q = result_q
         cfg           = config or config_obj or WorkerConfig()

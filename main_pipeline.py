@@ -9,7 +9,7 @@ import sys
 import threading
 from datetime import datetime
 from queue import Empty, Queue
-from typing import List
+from typing import Callable, List, Optional
 
 import config
 import cv2
@@ -35,17 +35,12 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-RUN_ID     = datetime.now().strftime("%Y%m%d_%H%M%S")
-OUTPUT_DIR = os.path.join(config.OUTPUT_ROOT, RUN_ID)
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-RICH_CSV_PATH   = os.path.join(OUTPUT_DIR, "results_rich.csv")
-# NEW: every frame with a matched plate detection, regardless of whether OCR
-# fully validated that track — this is what Stage 10 now draws boxes from,
-# so "detect as many plates as possible" isn't gated by full OCR validation.
-RAW_CSV_PATH    = os.path.join(OUTPUT_DIR, "results_raw_detections.csv")
-DB_PATH         = os.path.join(OUTPUT_DIR, "results.db")
-ANNOTATED_VIDEO = os.path.join(OUTPUT_DIR, "annotated_output.mp4")
+RUN_ID          = ""
+OUTPUT_DIR      = ""
+RICH_CSV_PATH   = ""
+RAW_CSV_PATH    = ""
+DB_PATH         = ""
+ANNOTATED_VIDEO = ""
 
 _RICH_FIELDS = [
     "frame_nmr", "car_id",
@@ -65,6 +60,7 @@ def _result_consumer(
     raw_rows: List[dict],
     stats: dict,
     crops_dir: str,
+    progress_callback: Optional[Callable[[dict], None]] = None,
 ) -> None:
     """
     Runs on its own thread. Drains RecognitionResults from Stage 6's worker
@@ -166,31 +162,66 @@ def _result_consumer(
                     # Track high confidence outputs live
                     if fused_conf >= config.FINAL_OUTPUT_CONF_THRESHOLD:
                         current_best = best_detections.get(result.track_id)
-                        if not current_best or fused_conf > float(current_best["Confidence"]):
-                            # get frame of best detection
-                            best_frame = result.frame_readings[0][4]
+                        if not current_best or fused_conf > float(current_best.get("Confidence", 0)):
+                            # get best reading frame
+                            best_reading = max(result.frame_readings, key=lambda r: r[1]) if result.frame_readings else None
+                            best_frame = best_reading[4] if best_reading else result.frame_readings[0][4]
                             sec = best_frame / fps
                             ts = f"{int(sec//3600):02d}:{int((sec%3600)//60):02d}:{sec%60:06.3f}"
                             
-                            # Determine target directory
-                            target_dir = crops_dir
-                            high_conf_crops_dir = os.path.join(OUTPUT_DIR, "plate_crops_high_confidence")
-                            if fused_conf >= config.HIGH_CONF_CROP_THRESHOLD and os.path.exists(high_conf_crops_dir):
-                                target_dir = high_conf_crops_dir
-                            
-                            context_f = os.path.join(target_dir, f"track_{int(result.track_id):03d}_frame_{best_frame:04d}_context.png")
-                            plate_b_f = os.path.join(target_dir, f"track_{int(result.track_id):03d}_frame_{best_frame:04d}_plate_bilateral.png")
+                            high_conf_dir = os.path.join(OUTPUT_DIR, "plate_crops_high_confidence")
+                            context_f = ""
+                            plate_b_f = ""
+                            plate_raw_f = ""
+
+                            for cand_dir in [high_conf_dir, crops_dir]:
+                                if not os.path.exists(cand_dir):
+                                    continue
+                                c_cand = os.path.join(cand_dir, f"track_{int(result.track_id):03d}_frame_{best_frame:04d}_context.png")
+                                pb_cand = os.path.join(cand_dir, f"track_{int(result.track_id):03d}_frame_{best_frame:04d}_plate_bilateral.png")
+                                pr_cand = os.path.join(cand_dir, f"track_{int(result.track_id):03d}_frame_{best_frame:04d}_plate.png")
+                                if not context_f and os.path.exists(c_cand):
+                                    context_f = c_cand
+                                if not plate_b_f and os.path.exists(pb_cand):
+                                    plate_b_f = pb_cand
+                                if not plate_raw_f and os.path.exists(pr_cand):
+                                    plate_raw_f = pr_cand
+
+                            if not context_f:
+                                context_f = os.path.join(crops_dir, f"track_{int(result.track_id):03d}_frame_{best_frame:04d}_context.png")
+                            if not plate_b_f:
+                                plate_b_f = os.path.join(crops_dir, f"track_{int(result.track_id):03d}_frame_{best_frame:04d}_plate_bilateral.png")
+                            if not plate_raw_f:
+                                plate_raw_f = plate_b_f
                             
                             best_detections[result.track_id] = {
+                                "track_id":                  int(result.track_id),
                                 "Track_ID":                  int(result.track_id),
+                                "license_plate":             fused_text,
                                 "License_Plate":             fused_text,
+                                "confidence":                round(fused_conf, 4),
                                 "Confidence":                f"{fused_conf:.4f}",
+                                "avg_sharpness":             round(result.avg_sharpness, 2),
                                 "Avg_Sharpness":             f"{result.avg_sharpness:.2f}",
+                                "timestamp":                 ts,
                                 "Timestamp":                 ts,
+                                "frame_number":              best_frame,
                                 "Frame_Number":              best_frame,
+                                "context_image":             os.path.abspath(context_f) if os.path.exists(context_f) else context_f,
                                 "Context_Image_Path":        os.path.abspath(context_f) if os.path.exists(context_f) else context_f,
+                                "plate_crop":                os.path.abspath(plate_raw_f) if os.path.exists(plate_raw_f) else plate_raw_f,
+                                "Plate_Crop_Path":           os.path.abspath(plate_raw_f) if os.path.exists(plate_raw_f) else plate_raw_f,
+                                "plate_bilateral":           os.path.abspath(plate_b_f) if os.path.exists(plate_b_f) else plate_b_f,
                                 "Plate_Bilateral_Path":      os.path.abspath(plate_b_f) if os.path.exists(plate_b_f) else plate_b_f,
                             }
+                            if progress_callback:
+                                try:
+                                    progress_callback({
+                                        "type": "new_plate",
+                                        "data": best_detections[result.track_id],
+                                    })
+                                except Exception:
+                                    pass
             elif result.status == RecognitionStatus.PARTIAL_SUCCESS and result.frame_partials:
                 fused_text, fused_conf, is_valid = fusion.process_partials(result.frame_partials)
                 
@@ -284,11 +315,28 @@ def _result_consumer(
     raw_file.close()
 
 
-def run() -> None:
+def run(
+    video_source: Optional[str] = None,
+    progress_callback: Optional[Callable[[dict], None]] = None,
+    stop_flag: Optional[threading.Event] = None,
+    *args,
+    **kwargs,
+) -> dict:
     import time
     import json
     import subprocess
-    
+
+    global RUN_ID, OUTPUT_DIR, RICH_CSV_PATH, RAW_CSV_PATH, DB_PATH, ANNOTATED_VIDEO
+    RUN_ID     = datetime.now().strftime("%Y%m%d_%H%M%S")
+    OUTPUT_DIR = os.path.join(config.OUTPUT_ROOT, RUN_ID)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    RICH_CSV_PATH   = os.path.join(OUTPUT_DIR, "results_rich.csv")
+    RAW_CSV_PATH    = os.path.join(OUTPUT_DIR, "results_raw_detections.csv")
+    DB_PATH         = os.path.join(OUTPUT_DIR, "results.db")
+    ANNOTATED_VIDEO = os.path.join(OUTPUT_DIR, "annotated_output.mp4")
+
+    active_video = video_source or config.VIDEO_SOURCE
     logger.info("Loading models (vehicle=%s, plate=%s, device=%s)...",
                 config.VEHICLE_MODEL_PATH, config.PLATE_MODEL_PATH, config.DEVICE)
 
@@ -337,22 +385,25 @@ def run() -> None:
     worker_pool.start()
     consumer_thread = threading.Thread(
         target=_result_consumer,
-        args=(result_queue, stop_event, fusion, db, RUN_ID, rows, raw_rows, stats, crops_dir),
+        args=(result_queue, stop_event, fusion, db, RUN_ID, rows, raw_rows, stats, crops_dir, progress_callback),
         daemon=True,
     )
     consumer_thread.start()
 
     ingestion = FrameIngestionStage(
-        FrameIngestionConfig(source=config.VIDEO_SOURCE, target_resolution=None)
+        FrameIngestionConfig(source=active_video, target_resolution=None)
     )
 
     finalized_count = 0
-    logger.info("Starting pipeline... (outputs -> %s)", OUTPUT_DIR)
+    logger.info("Starting pipeline on %s (outputs -> %s)", active_video, OUTPUT_DIR)
 
     with ingestion:
         total_frames = ingestion.source_frame_count
 
         for frame, frame_idx, ts in ingestion.frames():
+            if stop_flag and stop_flag.is_set():
+                logger.info("Pipeline stop requested early.")
+                break
 
             # ── Main thread, GPU: Stage 2 detect + track ────────────────────
             track_map = detection_tracking.process(frame)
@@ -398,8 +449,67 @@ def run() -> None:
             except Exception:
                 pass
 
+            if progress_callback and (frame_idx % 2 == 0 or frame_idx + 1 == total_frames):
+                try:
+                    progress_callback({
+                        "type": "telemetry",
+                        "data": {
+                            "frame_idx": frame_idx + 1,
+                            "total_frames": total_frames,
+                            "fps": round(ingestion.actual_fps, 1),
+                            "active_count": buffering.active_count,
+                            "finalized_count": finalized_count,
+                            "fused_success": stats["fused_success"],
+                            "no_plate": stats["no_plate"],
+                            "status": "running",
+                            "run_id": RUN_ID,
+                        }
+                    })
+                except Exception:
+                    pass
+
 
     print()
+    if stop_flag and stop_flag.is_set():
+        logger.info("Pipeline stop requested early. Halting immediately and draining remaining queues...")
+        while not processing_queue.empty():
+            try:
+                processing_queue.get_nowait()
+                processing_queue.task_done()
+            except Exception:
+                break
+        worker_pool.shutdown()
+        stop_event.set()
+        consumer_thread.join(timeout=3)
+        db.close()
+        try:
+            with open(os.path.join(OUTPUT_DIR, "status.json"), "w") as f:
+                json.dump({
+                    "frame_idx": frame_idx + 1 if 'frame_idx' in locals() else 0,
+                    "total_frames": total_frames if 'total_frames' in locals() else 0,
+                    "active_count": 0,
+                    "finalized_count": finalized_count,
+                    "fused_success": stats["fused_success"],
+                    "no_plate": stats["no_plate"],
+                    "status": "stopped"
+                }, f)
+        except Exception:
+            pass
+        stopped_summary = {
+            "run_id": RUN_ID,
+            "output_dir": OUTPUT_DIR,
+            "finalized_count": finalized_count,
+            "fused_success": stats["fused_success"],
+            "no_plate": stats["no_plate"],
+            "status": "stopped",
+        }
+        if progress_callback:
+            try:
+                progress_callback({"type": "stopped", "data": stopped_summary})
+            except Exception:
+                pass
+        return stopped_summary
+
     logger.info("Ingestion complete. Flushing vehicles still active at stream end...")
 
     # FIX: previously any vehicle still ACTIVE when the video ended was
@@ -487,9 +597,40 @@ def run() -> None:
                 sec = f_idx / fps
                 ts = f"{int(sec//3600):02d}:{int((sec%3600)//60):02d}:{sec%60:06.3f}"
                 
-                # Check for existing crop images
-                context_f = os.path.join(crops_dir, f"track_{int(car_id):03d}_frame_{f_idx:04d}_context.png")
-                plate_b_f = os.path.join(crops_dir, f"track_{int(car_id):03d}_frame_{f_idx:04d}_plate_bilateral.png")
+                # Check for existing crop images across high_conf and standard crops
+                context_f = ""
+                plate_b_f = ""
+                for cand_dir in [high_conf_crops_dir, crops_dir]:
+                    if not os.path.exists(cand_dir):
+                        continue
+                    c_cand = os.path.join(cand_dir, f"track_{int(car_id):03d}_frame_{f_idx:04d}_context.png")
+                    pb_cand = os.path.join(cand_dir, f"track_{int(car_id):03d}_frame_{f_idx:04d}_plate_bilateral.png")
+                    if not context_f and os.path.exists(c_cand):
+                        context_f = c_cand
+                    if not plate_b_f and os.path.exists(pb_cand):
+                        plate_b_f = pb_cand
+
+                # Fallback search if exact frame wasn't the crop frame
+                from pathlib import Path
+                if not context_f or not os.path.exists(context_f):
+                    for cand_dir in [high_conf_crops_dir, crops_dir]:
+                        if os.path.exists(cand_dir):
+                            matches = list(Path(cand_dir).glob(f"track_{int(car_id):03d}_frame_*_context.png"))
+                            if matches:
+                                context_f = str(matches[0])
+                                break
+                if not plate_b_f or not os.path.exists(plate_b_f):
+                    for cand_dir in [high_conf_crops_dir, crops_dir]:
+                        if os.path.exists(cand_dir):
+                            matches = list(Path(cand_dir).glob(f"track_{int(car_id):03d}_frame_*_plate*.png"))
+                            if matches:
+                                plate_b_f = str(matches[0])
+                                break
+
+                if not context_f:
+                    context_f = os.path.join(crops_dir, f"track_{int(car_id):03d}_frame_{f_idx:04d}_context.png")
+                if not plate_b_f:
+                    plate_b_f = os.path.join(crops_dir, f"track_{int(car_id):03d}_frame_{f_idx:04d}_plate_bilateral.png")
                 
                 high_conf_outputs.append({
                     "Track_ID":                  int(car_id),
@@ -566,5 +707,26 @@ def run() -> None:
     except Exception:
         pass
 
+    result_summary = {
+        "run_id": RUN_ID,
+        "output_dir": OUTPUT_DIR,
+        "finalized_count": finalized_count,
+        "fused_success": stats["fused_success"],
+        "no_plate": stats["no_plate"],
+        "unique_plates": len(unique_plates),
+        "status": "complete",
+        "rich_csv": RICH_CSV_PATH,
+        "raw_csv": RAW_CSV_PATH,
+    }
+    if progress_callback:
+        try:
+            progress_callback({"type": "complete", "data": result_summary})
+        except Exception:
+            pass
+
+    return result_summary
+
+
 if __name__ == "__main__":
     run()
+

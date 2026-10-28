@@ -18,55 +18,98 @@ from __future__ import annotations
 
 import os
 
+# Ensure Transformers only uses PyTorch (disables broken/partial TensorFlow checks)
+os.environ["USE_TF"] = "0"
+os.environ["USE_FLAX"] = "0"
+os.environ["USE_TORCH"] = "1"
+
 try:
     import torch
-    if torch.cuda.is_available():
+    _env_dev = os.getenv("DEVICE", "").strip().lower()
+    if _env_dev in ("cuda", "mps", "cpu"):
+        DEVICE = _env_dev
+    elif torch.cuda.is_available():
         DEVICE = "cuda"
     elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         DEVICE = "mps"
     else:
         DEVICE = "cpu"
 except Exception:
-    DEVICE = "cpu"
+    DEVICE = os.getenv("DEVICE", "cpu")
 
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.getenv("PROJECT_ROOT", os.path.dirname(os.path.abspath(__file__))))
 
-MODEL_DIR = os.path.join(PROJECT_ROOT, "models")
 
-VEHICLE_MODEL_PATH = os.getenv("VEHICLE_MODEL_PATH", "yolov8s.pt")
+def _find_first_existing(*candidates: str | None, default: str) -> str:
+    """Helper to locate the first existing file or directory among candidates, falling back cleanly."""
+    for path in candidates:
+        if path and os.path.exists(path):
+            return os.path.abspath(path)
+    return os.path.abspath(default) if default else ""
+
+
+# ── Directory Layout ──────────────────────────────────────────────────────────
+MODEL_DIR = os.getenv("MODEL_DIR", os.path.join(PROJECT_ROOT, "models"))
+
+OUTPUT_ROOT = os.path.abspath(os.getenv("OUTPUT_ROOT", os.path.join(PROJECT_ROOT, "output")))
+
+# ── TrOCR Custom OCR Model Checkpoint ─────────────────────────────────────────
+TROCR_MODEL_PATH = os.getenv(
+    "TROCR_MODEL_PATH",
+    _find_first_existing(
+        os.path.join(PROJECT_ROOT, "model_checkpoint"),
+        os.path.join(PROJECT_ROOT, "trocr_integration_package", "model_checkpoint"),
+        default=os.path.join(PROJECT_ROOT, "model_checkpoint"),
+    )
+)
+
+SAMPLE_CROPS_DIR = os.getenv(
+    "SAMPLE_CROPS_DIR",
+    _find_first_existing(
+        os.path.join(PROJECT_ROOT, "sample_crops"),
+        os.path.join(PROJECT_ROOT, "trocr_integration_package", "sample_crops"),
+        default=os.path.join(PROJECT_ROOT, "sample_crops"),
+    )
+)
+
+# ── Vehicle and Plate YOLO Detectors ──────────────────────────────────────────
+VEHICLE_MODEL_PATH = os.getenv(
+    "VEHICLE_MODEL_PATH",
+    _find_first_existing(
+        os.path.join(MODEL_DIR, "yolo11m.pt"),
+        os.path.join(PROJECT_ROOT, "yolo11m.pt"),
+        default="yolo11m.pt",
+    )
+)
 
 PLATE_MODEL_PATH = os.getenv(
     "PLATE_MODEL_PATH",
-    os.path.join(MODEL_DIR, "license_plate_yolo26m-3", "weights", "best.pt")
-    if os.path.exists(os.path.join(MODEL_DIR, "license_plate_yolo26m-3", "weights", "best.pt"))
-    else os.path.join(MODEL_DIR, "best.pt")
+    _find_first_existing(
+        os.path.join(MODEL_DIR, "license_plate_yolo26m-3", "weights", "best.pt"),
+        os.path.join(MODEL_DIR, "best.pt"),
+        os.path.join(PROJECT_ROOT, "models", "best.pt"),
+        os.path.join(PROJECT_ROOT, "best.pt"),
+        default=os.path.join(MODEL_DIR, "best.pt"),
+    )
 )
+
+# ── Video Source (Input) ──────────────────────────────────────────────────────
+# Change this filename to whatever video you want to run:
+INPUT_VIDEO_NAME = "test3.mp4"
 
 VIDEO_SOURCE = os.getenv(
     "VIDEO_SOURCE",
-    os.path.join(PROJECT_ROOT, "dataset", "test3.mp4")
-)
-
-OUTPUT_ROOT = os.getenv(
-    "OUTPUT_ROOT",
-    os.path.join(PROJECT_ROOT, "output")
-)
-
-TROCR_MODEL_PATH = os.getenv(
-    "TROCR_MODEL_PATH",
-    os.path.join(PROJECT_ROOT, "model_checkpoint")
-    if os.path.exists(os.path.join(PROJECT_ROOT, "model_checkpoint"))
-    else os.path.join(PROJECT_ROOT, "trocr_integration_package", "model_checkpoint")
+    INPUT_VIDEO_NAME if os.path.isabs(INPUT_VIDEO_NAME) else _find_first_existing(
+        os.path.join(PROJECT_ROOT, INPUT_VIDEO_NAME),
+        os.path.join(PROJECT_ROOT, "dataset", INPUT_VIDEO_NAME),
+        os.path.join(PROJECT_ROOT, "input", INPUT_VIDEO_NAME),
+        default=os.path.join(PROJECT_ROOT, INPUT_VIDEO_NAME),
+    )
 )
 
 # ── Vehicle classes (COCO ids) ────────────────────────────────────────────────
-# ==============================================================================
-# REMINDER: Currently configured to track CARS ONLY (COCO class 2).
-# If you ever want to re-enable buses and trucks in the future, change this back to:
-# VEHICLE_CLASS_IDS = {2, 5, 7}   # 2: car, 5: bus, 7: truck
-# (Motorcycle is COCO class 3)
-# ==============================================================================
-VEHICLE_CLASS_IDS = {2}   # CARS ONLY
+# COCO class IDs: 2: car, 3: motorcycle/bike, 5: bus, 7: truck
+VEHICLE_CLASS_IDS = {2, 3, 5, 7}   # Cars, Bikes, Buses, Trucks
 
 # ── Detection / tracking ──────────────────────────────────────────────────────
 DETECTION_CONF_THRESHOLD = 0.25
@@ -145,12 +188,38 @@ VEHICLE_BBOX_ASSOC_EXPAND = 0.12
 
 # ── Worker pool / OCR (Stage 6) ────────────────────────────────────────────────
 # TrOCR model runs batched inference per vehicle track.
-NUM_WORKERS = 3     # concurrent worker threads for crop preparation and dispatch
-TROCR_MIN_CONF_THRESHOLD = 0.35  # Minimum confidence to accept a raw TrOCR candidate
+NUM_WORKERS = int(os.getenv("NUM_WORKERS", "3"))     # concurrent worker threads for crop preparation and dispatch
+TROCR_MIN_CONF_THRESHOLD = float(os.getenv("TROCR_MIN_CONF_THRESHOLD", "0.35"))  # Minimum confidence to accept a raw TrOCR candidate
+TROCR_USE_FP16 = os.getenv("TROCR_USE_FP16", "true").lower() in ("true", "1", "yes")
 
 # ── Temporal fusion (Stage 7) ─────────────────────────────────────────────────
-MIN_READINGS_FOR_FUSION = 2
+MIN_READINGS_FOR_FUSION = int(os.getenv("MIN_READINGS_FOR_FUSION", "2"))
 
 # ── Final Outputs Filtering ───────────────────────────────────────────────────
-FINAL_OUTPUT_CONF_THRESHOLD = 0.20  # Minimum confidence required for high-confidence final output table
-HIGH_CONF_CROP_THRESHOLD = 0.40     # Threshold for routing plate crops to the high confidence folder
+FINAL_OUTPUT_CONF_THRESHOLD = float(os.getenv("FINAL_OUTPUT_CONF_THRESHOLD", "0.20"))  # Minimum confidence required for high-confidence final output table
+HIGH_CONF_CROP_THRESHOLD = float(os.getenv("HIGH_CONF_CROP_THRESHOLD", "0.40"))     # Threshold for routing plate crops to the high confidence folder
+
+
+def print_config_summary() -> None:
+    """Prints a human-readable diagnostics table of resolved paths and device status."""
+    print("=" * 70)
+    print("ALPR Pipeline Configuration Summary (CapstoneCustomOCR)")
+    print("=" * 70)
+    print(f"  PROJECT_ROOT       : {PROJECT_ROOT}")
+    print(f"  DEVICE             : {DEVICE}")
+    print(f"  MODEL_DIR          : {MODEL_DIR} ({'EXISTS' if os.path.exists(MODEL_DIR) else 'NOT FOUND'})")
+    print(f"  VEHICLE_MODEL_PATH : {VEHICLE_MODEL_PATH} ({'EXISTS' if os.path.exists(VEHICLE_MODEL_PATH) else 'AUTO-DOWNLOAD / FILENAME'})")
+    print(f"  PLATE_MODEL_PATH   : {PLATE_MODEL_PATH} ({'EXISTS' if os.path.exists(PLATE_MODEL_PATH) else 'NOT FOUND'})")
+    print(f"  TROCR_MODEL_PATH   : {TROCR_MODEL_PATH} ({'EXISTS' if os.path.exists(TROCR_MODEL_PATH) else 'NOT FOUND'})")
+    print(f"  SAMPLE_CROPS_DIR   : {SAMPLE_CROPS_DIR} ({'EXISTS' if os.path.exists(SAMPLE_CROPS_DIR) else 'NOT FOUND'})")
+    print(f"  VIDEO_SOURCE       : {VIDEO_SOURCE} ({'EXISTS' if os.path.exists(VIDEO_SOURCE) else 'NOT FOUND'})")
+    print(f"  OUTPUT_ROOT        : {OUTPUT_ROOT}")
+    print(f"  NUM_WORKERS        : {NUM_WORKERS}")
+    print(f"  TROCR_MIN_CONF     : {TROCR_MIN_CONF_THRESHOLD}")
+    print(f"  TROCR_USE_FP16     : {TROCR_USE_FP16}")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    print_config_summary()
+

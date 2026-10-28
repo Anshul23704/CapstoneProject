@@ -1,4 +1,8 @@
 import os
+os.environ["USE_TF"] = "0"
+os.environ["USE_FLAX"] = "0"
+os.environ["USE_TORCH"] = "1"
+
 import torch
 import torch.nn.functional as F
 import numpy as np
@@ -32,7 +36,11 @@ class TrOCRInferenceEngine:
         self.tokenizer = CharacterTokenizer()
         
         if not os.path.exists(model_path):
-            raise FileNotFoundError(f"TrOCR checkpoint directory not found at: {model_path}")
+            candidate = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), model_path)
+            if os.path.exists(candidate):
+                model_path = candidate
+            else:
+                raise FileNotFoundError(f"TrOCR checkpoint directory not found at: {model_path}")
 
         # Prefer local preprocessor config for 100% offline execution
         if os.path.exists(os.path.join(model_path, "preprocessor_config.json")):
