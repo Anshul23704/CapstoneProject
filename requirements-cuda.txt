@@ -1,0 +1,14 @@
+# CUDA 12.4 PyTorch + Pipeline Requirements (Windows / Linux NVIDIA GPUs)
+# Verified on Python 3.12.6.
+# Usage:
+#   pip install -r requirements-cuda.txt
+# (Or with uv for faster installs: uv pip install -r requirements-cuda.txt)
+#
+# Note: On macOS (Apple Silicon MPS) or CPU-only machines, use requirements.txt instead.
+# For TensorRT FP16 acceleration on Windows/Linux NVIDIA GPUs, install tensorrt and run:
+#   python export_models.py --targets engine
+
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124
+-r requirements.txt

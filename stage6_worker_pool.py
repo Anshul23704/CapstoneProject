@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import threading
+import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from queue import Queue
@@ -34,20 +36,51 @@ BBox = Tuple[int, int, int, int]
 
 
 class _DiagnosticCounters:
-    """Tallies, across all worker threads, how many frames survive each step."""
+    """Tallies, across all worker threads, how many frames survive each step and phase timings."""
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.frames_seen         = 0
-        self.skipped_blurry      = 0
-        self.no_plate_bbox       = 0
-        self.crop_empty          = 0
-        self.ocr_empty           = 0
-        self.ocr_format_rejected = 0
-        self.ocr_forwarded       = 0
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.frames_seen         = 0
+            self.skipped_blurry      = 0
+            self.no_plate_bbox       = 0
+            self.crop_empty          = 0
+            self.ocr_empty           = 0
+            self.ocr_format_rejected = 0
+            self.ocr_forwarded       = 0
+            self.jobs_processed      = 0
+            self.ocr_batches         = 0
+            self.ocr_crops           = 0
+            self.prep_s              = 0.0
+            self.ocr_s               = 0.0
+            self.post_crop_s         = 0.0
 
     def bump(self, field: str) -> None:
         with self._lock:
             setattr(self, field, getattr(self, field) + 1)
+
+    def add_job_timings(self, prep_s: float, ocr_s: float, post_crop_s: float, num_crops: int) -> None:
+        with self._lock:
+            self.jobs_processed += 1
+            self.prep_s += prep_s
+            self.ocr_s += ocr_s
+            self.post_crop_s += post_crop_s
+            if num_crops > 0:
+                self.ocr_batches += 1
+                self.ocr_crops += num_crops
+
+    def snapshot_timings(self) -> dict:
+        with self._lock:
+            return {
+                "jobs_processed": self.jobs_processed,
+                "ocr_batches": self.ocr_batches,
+                "ocr_crops": self.ocr_crops,
+                "worker_prep_s": round(self.prep_s, 4),
+                "worker_ocr_s": round(self.ocr_s, 4),
+                "worker_post_crop_s": round(self.post_crop_s, 4),
+            }
 
     def report(self) -> str:
         return (
@@ -69,10 +102,9 @@ DIAG = _DiagnosticCounters()
 
 
 class RecognitionStatus(Enum):
-    SUCCESS         = auto()
-    PARTIAL_SUCCESS = auto()
-    FAILED          = auto()
-    NO_PLATE        = auto()
+    SUCCESS  = auto()
+    FAILED   = auto()
+    NO_PLATE = auto()
 
 
 @dataclass
@@ -83,12 +115,9 @@ class RecognitionResult:
     confidence:               float
     status:                   RecognitionStatus
     plate_bbox:               Optional[BBox] = None
-    best_crop_path:           str = ""
     # Per-frame OCR readings forwarded to Stage 7 temporal fusion:
     # tuple of (formatted_text, conf, vehicle_bbox, plate_bbox_full, frame_idx)
     frame_readings:           tuple = ()
-    frame_partials:           tuple = ()
-    frame_readings_bilateral: tuple = ()
     # Raw bounding boxes for Stage 10 video rendering
     raw_detections:           tuple = ()
     winner_branch:            str = "trocr"
@@ -98,13 +127,12 @@ class RecognitionResult:
 @dataclass
 class WorkerConfig:
     plate_padding:       int   = pipeline_config.PLATE_PADDING
-    use_gpu:             bool  = (pipeline_config.DEVICE in ("cuda", "mps"))
-    upscale_factor:      float = pipeline_config.PLATE_UPSCALE_FACTOR
     blur_threshold:      float = pipeline_config.BLUR_THRESHOLD
-    save_crops:          bool  = True
+    save_crops:          bool  = pipeline_config.SAVE_CROPS
+    save_all_crops:      bool  = pipeline_config.SAVE_ALL_CROPS
+    png_compression:     int   = pipeline_config.PNG_COMPRESSION
     crops_dir:           Optional[str] = None
     high_conf_crops_dir: Optional[str] = None
-    partial_crops_dir:   Optional[str] = None
     high_conf_threshold: float = pipeline_config.HIGH_CONF_CROP_THRESHOLD
     trocr_model_path:    str   = pipeline_config.TROCR_MODEL_PATH
     min_conf:            float = pipeline_config.TROCR_MIN_CONF_THRESHOLD
@@ -162,8 +190,13 @@ class Worker(threading.Thread):
         frame_readings: List[Tuple[str, float, BBox, Optional[BBox], int]] = []
         sharpness_values = []
 
+        t_prep0 = time.perf_counter()
         for frame_entry in job.selected_frames:
-            sharpness = laplacian_sharpness(frame_entry.crop)
+            sharpness = (
+                frame_entry.sharpness
+                if frame_entry.sharpness is not None
+                else laplacian_sharpness(frame_entry.crop)
+            )
             if sharpness < self.cfg.blur_threshold:
                 DIAG.bump("skipped_blurry")
                 continue
@@ -184,11 +217,19 @@ class Worker(threading.Thread):
                 continue
 
             valid_candidates.append((frame_entry, plate_crop, sharpness))
+        prep_s = time.perf_counter() - t_prep0
 
+        ocr_s = 0.0
+        post_crop_s = 0.0
         if valid_candidates:
             # Batched TrOCR GPU inference across all crops for this track
             crops_batch = [c for (_, c, _) in valid_candidates]
+            t_ocr0 = time.perf_counter()
             batch_predictions = self.engine.predict_batch(crops_batch)
+            ocr_s = time.perf_counter() - t_ocr0
+
+            t_post0 = time.perf_counter()
+            best_crop_payload = None
 
             for (frame_entry, plate_crop, sharpness), (pred_text, avg_conf, char_confs) in zip(valid_candidates, batch_predictions):
                 clean = clean_ocr_text(pred_text)
@@ -217,43 +258,17 @@ class Worker(threading.Thread):
                     f_text, f_conf,
                 ))
 
-                # Save enhanced crop and comparison context image
                 if self.cfg.save_crops and (self.cfg.crops_dir or self.cfg.high_conf_crops_dir):
-                    try:
-                        dirs_to_save = []
-                        if self.cfg.crops_dir:
-                            dirs_to_save.append(self.cfg.crops_dir)
-                        if f_text and f_conf >= self.cfg.high_conf_threshold and self.cfg.high_conf_crops_dir:
-                            if self.cfg.high_conf_crops_dir not in dirs_to_save:
-                                dirs_to_save.append(self.cfg.high_conf_crops_dir)
+                    if self.cfg.save_all_crops:
+                        self._save_frame_crops(job.track_id, frame_entry, plate_crop, f_text, f_conf)
+                    elif f_text and (best_crop_payload is None or f_conf > best_crop_payload[4]):
+                        best_crop_payload = (job.track_id, frame_entry, plate_crop, f_text, f_conf)
 
-                        if dirs_to_save:
-                            prefix = f"track_{job.track_id:03d}_frame_{frame_entry.frame_idx:04d}"
-                            roi = frame_entry.full_frame
-                            context_img = None
-                            if roi is not None and roi.size > 0:
-                                context_img = roi.copy()
-                                ox, oy = frame_entry.roi_offset
-                                px1, py1, px2, py2 = frame_entry.plate_bbox
-                                lx1 = max(0, px1 - ox)
-                                ly1 = max(0, py1 - oy)
-                                lx2 = min(context_img.shape[1], px2 - ox)
-                                ly2 = min(context_img.shape[0], py2 - oy)
-                                cv2.rectangle(context_img, (lx1, ly1), (lx2, ly2), (0, 255, 0), 2)
+            if not self.cfg.save_all_crops and best_crop_payload is not None:
+                self._save_frame_crops(*best_crop_payload)
+            post_crop_s = time.perf_counter() - t_post0
 
-                                lbl = f"TrOCR: {f_text} ({f_conf:.2f})" if f_text else "No Plate Detected"
-                                cv2.putText(context_img, lbl, (lx1, max(18, ly1 - 18)),
-                                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
-
-                            for target_dir in dirs_to_save:
-                                os.makedirs(target_dir, exist_ok=True)
-                                # Save plate image (and backwards-compatible _plate_bilateral.png)
-                                cv2.imwrite(os.path.join(target_dir, f"{prefix}_plate.png"), plate_crop)
-                                cv2.imwrite(os.path.join(target_dir, f"{prefix}_plate_bilateral.png"), plate_crop)
-                                if context_img is not None:
-                                    cv2.imwrite(os.path.join(target_dir, f"{prefix}_context.png"), context_img)
-                    except Exception as exc:
-                        logger.debug("Failed saving crop image: %s", exc)
+        DIAG.add_job_timings(prep_s, ocr_s, post_crop_s, len(valid_candidates))
 
         if frame_readings:
             status = RecognitionStatus.SUCCESS
@@ -266,19 +281,81 @@ class Worker(threading.Thread):
         avg_sharpness = float(sum(sharpness_values) / len(sharpness_values)) if sharpness_values else 0.0
 
         return RecognitionResult(
-            job_id                   = job.job_id,
-            track_id                 = job.track_id,
-            plate_text               = best_text,
-            confidence               = best_conf,
-            status                   = status,
-            plate_bbox               = best_bbox,
-            frame_readings           = tuple(frame_readings),
-            frame_partials           = (),
-            frame_readings_bilateral = tuple(frame_readings),
-            raw_detections           = tuple(raw_detections),
-            winner_branch            = "trocr",
-            avg_sharpness            = avg_sharpness,
+            job_id         = job.job_id,
+            track_id       = job.track_id,
+            plate_text     = best_text,
+            confidence     = best_conf,
+            status         = status,
+            plate_bbox     = best_bbox,
+            frame_readings = tuple(frame_readings),
+            raw_detections = tuple(raw_detections),
+            winner_branch  = "trocr",
+            avg_sharpness  = avg_sharpness,
         )
+
+    def _save_frame_crops(
+        self,
+        track_id: int,
+        frame_entry,
+        plate_crop: np.ndarray,
+        f_text: str,
+        f_conf: float,
+    ) -> None:
+        """Write plate and annotated context PNGs once with fast compression, hardlinking duplicates."""
+        try:
+            dirs_to_save = []
+            if self.cfg.crops_dir:
+                dirs_to_save.append(self.cfg.crops_dir)
+            if f_text and f_conf >= self.cfg.high_conf_threshold and self.cfg.high_conf_crops_dir:
+                if self.cfg.high_conf_crops_dir not in dirs_to_save:
+                    dirs_to_save.append(self.cfg.high_conf_crops_dir)
+            if not dirs_to_save:
+                return
+
+            prefix = f"track_{track_id:03d}_frame_{frame_entry.frame_idx:04d}"
+            roi = frame_entry.full_frame
+            context_img = None
+            if roi is not None and roi.size > 0:
+                context_img = roi.copy()
+                ox, oy = frame_entry.roi_offset
+                px1, py1, px2, py2 = frame_entry.plate_bbox
+                lx1 = max(0, px1 - ox)
+                ly1 = max(0, py1 - oy)
+                lx2 = min(context_img.shape[1], px2 - ox)
+                ly2 = min(context_img.shape[0], py2 - oy)
+                cv2.rectangle(context_img, (lx1, ly1), (lx2, ly2), (0, 255, 0), 2)
+
+                lbl = f"TrOCR: {f_text} ({f_conf:.2f})" if f_text else "No Plate Detected"
+                cv2.putText(context_img, lbl, (lx1, max(18, ly1 - 18)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
+
+            png_params = [cv2.IMWRITE_PNG_COMPRESSION, max(0, min(9, int(self.cfg.png_compression)))]
+            primary_dir = dirs_to_save[0]
+            os.makedirs(primary_dir, exist_ok=True)
+            primary_plate = os.path.join(primary_dir, f"{prefix}_plate.png")
+            cv2.imwrite(primary_plate, plate_crop, png_params)
+
+            primary_context = None
+            if context_img is not None:
+                primary_context = os.path.join(primary_dir, f"{prefix}_context.png")
+                cv2.imwrite(primary_context, context_img, png_params)
+
+            for extra_dir in dirs_to_save[1:]:
+                os.makedirs(extra_dir, exist_ok=True)
+                self._link_or_copy(primary_plate, os.path.join(extra_dir, f"{prefix}_plate.png"))
+                if primary_context is not None:
+                    self._link_or_copy(primary_context, os.path.join(extra_dir, f"{prefix}_context.png"))
+        except Exception as exc:
+            logger.debug("Failed saving crop image: %s", exc)
+
+    @staticmethod
+    def _link_or_copy(src: str, dst: str) -> None:
+        if os.path.exists(dst):
+            return
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
 
     # ── Cropping ─────────────────────────────────────────────────────────────
 
@@ -311,6 +388,7 @@ class WorkerPoolStage:
 
     def __init__(self, job_q: Queue, result_q: Queue,
                  num_workers: int = pipeline_config.NUM_WORKERS, config: WorkerConfig = None, config_obj: WorkerConfig = None):
+        DIAG.reset()
         self.job_q    = job_q
         self.result_q = result_q
         cfg           = config or config_obj or WorkerConfig()
@@ -319,6 +397,10 @@ class WorkerPoolStage:
     def start(self) -> None:
         for w in self.workers:
             w.start()
+
+    @staticmethod
+    def timing_summary() -> dict:
+        return DIAG.snapshot_timings()
 
     def shutdown(self) -> None:
         for _ in self.workers:

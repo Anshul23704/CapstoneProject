@@ -204,6 +204,12 @@ export default function VideoControlPanel({
               </button>
             )}
           </div>
+
+          {!hasOutputVideo && (
+            <p style={{ fontSize: '0.75rem', color: '#64748b', marginTop: '10px' }}>
+              Note: Annotated MP4 video rendering (Stage 10) is currently disabled in this build.
+            </p>
+          )}
         </div>
 
         {/* Right: Drag-Drop Upload Zone */}

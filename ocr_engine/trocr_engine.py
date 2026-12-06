@@ -47,16 +47,19 @@ class TrOCRInferenceEngine:
             self.image_processor = ViTImageProcessor.from_pretrained(model_path)
         else:
             self.image_processor = ViTImageProcessor.from_pretrained("microsoft/trocr-small-printed")
-            
+
         self.model = VisionEncoderDecoderModel.from_pretrained(model_path)
-        
-        # Enable FP16 for ~2x GPU inference acceleration and 50% VRAM reduction (CUDA only)
-        self.use_fp16 = use_fp16 and self.device.type == "cuda"
+
+        # Enable FP16 on CUDA and Apple Silicon MPS for faster inference and lower memory bandwidth
+        self.use_fp16 = bool(use_fp16 and self.device.type in ("cuda", "mps"))
         if self.use_fp16:
             self.model.half()
-            
+
         self.model.to(self.device)
         self.model.eval()
+        self.model.config.use_cache = True
+        if hasattr(self.model, "decoder") and hasattr(self.model.decoder, "config"):
+            self.model.decoder.config.use_cache = True
 
     def _prepare_image(self, img_input):
         if isinstance(img_input, str):
@@ -71,6 +74,45 @@ class TrOCRInferenceEngine:
         else:
             raise ValueError(f"Unsupported image type: {type(img_input)}. Expected ndarray, PIL Image, or str path.")
 
+    def _preprocess_batch(self, image_inputs) -> torch.Tensor:
+        """Keep exact ViTImageProcessor resampling parity with training while feeding device/dtype."""
+        pil_images = [self._prepare_image(img) for img in image_inputs]
+        pixel_values = self.image_processor(images=pil_images, return_tensors="pt").pixel_values
+        pixel_values = pixel_values.to(self.device, non_blocking=(self.device.type == "cuda"))
+        if self.use_fp16:
+            pixel_values = pixel_values.half()
+        return pixel_values
+
+    def _decode_outputs(self, outputs, batch_size: int):
+        """Vectorized GPU softmax + single CPU transfer for decoded strings and token confidences."""
+        if not outputs.scores:
+            return [("", 0.0, []) for _ in range(batch_size)]
+
+        scores = torch.stack(outputs.scores, dim=1)  # (B, S, vocab)
+        probs = F.softmax(scores.float(), dim=-1)
+        seq = outputs.sequences[:, 1 : 1 + scores.shape[1]]  # (B, S)
+        token_probs = probs.gather(-1, seq.unsqueeze(-1)).squeeze(-1)
+
+        seq_rows = seq.tolist()
+        prob_rows = token_probs.tolist()
+        eos_id = self.tokenizer.eos_token_id
+        skip_ids = (self.tokenizer.pad_token_id, self.tokenizer.bos_token_id)
+
+        batch_results = []
+        for b in range(batch_size):
+            tokens = seq_rows[b]
+            tok_probs = prob_rows[b]
+            pred_text = self.tokenizer.decode(tokens)
+            char_confs = []
+            for tok_id, p in zip(tokens, tok_probs):
+                if tok_id == eos_id:
+                    break
+                if tok_id not in skip_ids:
+                    char_confs.append(round(p, 4))
+            avg_conf = round(sum(char_confs) / len(char_confs), 4) if char_confs else 0.0
+            batch_results.append((pred_text, avg_conf, char_confs))
+        return batch_results
+
     def predict(self, image_input):
         """
         Runs single-image OCR inference.
@@ -83,34 +125,7 @@ class TrOCRInferenceEngine:
             avg_confidence (float): Mean confidence across predicted characters
             char_confidences (list of float): Softmax probability per character position
         """
-        pil_image = self._prepare_image(image_input)
-        pixel_values = self.image_processor(images=pil_image, return_tensors="pt").pixel_values.to(self.device)
-        if self.use_fp16:
-            pixel_values = pixel_values.half()
-
-        with torch.no_grad():
-            outputs = self.model.generate(
-                pixel_values,
-                max_length=12,
-                num_beams=1,
-                output_scores=True,
-                return_dict_in_generate=True
-            )
-
-        token_sequence = outputs.sequences[0][1:]
-        predicted_string = self.tokenizer.decode(token_sequence.tolist())
-
-        char_confidences = []
-        for step, logits in enumerate(outputs.scores):
-            tok_id = token_sequence[step].item()
-            if tok_id == self.tokenizer.eos_token_id:
-                break
-            if tok_id not in (self.tokenizer.pad_token_id, self.tokenizer.bos_token_id):
-                probs = F.softmax(logits[0], dim=-1)
-                char_confidences.append(round(probs[tok_id].item(), 4))
-
-        avg_confidence = round(sum(char_confidences) / len(char_confidences), 4) if char_confidences else 0.0
-        return predicted_string, avg_confidence, char_confidences
+        return self.predict_batch([image_input])[0]
 
     def predict_batch(self, image_inputs):
         """
@@ -126,37 +141,16 @@ class TrOCRInferenceEngine:
         if not image_inputs:
             return []
 
-        pil_images = [self._prepare_image(img) for img in image_inputs]
-        pixel_values = self.image_processor(images=pil_images, return_tensors="pt").pixel_values.to(self.device)
-        if self.use_fp16:
-            pixel_values = pixel_values.half()
+        pixel_values = self._preprocess_batch(image_inputs)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             outputs = self.model.generate(
                 pixel_values,
                 max_length=12,
                 num_beams=1,
+                use_cache=True,
                 output_scores=True,
                 return_dict_in_generate=True
             )
 
-        batch_results = []
-        batch_size = pixel_values.shape[0]
-
-        for b in range(batch_size):
-            token_sequence = outputs.sequences[b][1:]
-            pred_text = self.tokenizer.decode(token_sequence.tolist())
-
-            char_confs = []
-            for step, logits in enumerate(outputs.scores):
-                tok_id = token_sequence[step].item()
-                if tok_id == self.tokenizer.eos_token_id:
-                    break
-                if tok_id not in (self.tokenizer.pad_token_id, self.tokenizer.bos_token_id):
-                    probs = F.softmax(logits[b], dim=-1)
-                    char_confs.append(round(probs[tok_id].item(), 4))
-
-            avg_conf = round(sum(char_confs) / len(char_confs), 4) if char_confs else 0.0
-            batch_results.append((pred_text, avg_conf, char_confs))
-
-        return batch_results
+        return self._decode_outputs(outputs, pixel_values.shape[0])

@@ -76,6 +76,9 @@ class FrameEntry:
     # where this IS set).
     plate_bbox:  Optional[BBox] = None
     plate_conf:  float          = 0.0
+    # Lazily cached Laplacian variance of `crop` so Stage 5 and Stage 6 do not
+    # recompute sharpness multiple times for the same frame.
+    sharpness:   Optional[float] = None
 
 
 @dataclass
@@ -102,8 +105,6 @@ class BufferingConfig:
     max_buffer_size:  Optional[int] = config.BUFFER_MAX_SIZE
     timeout_frames:   int = config.BUFFER_TIMEOUT_FRAMES
     force_finalize_at: Optional[int] = config.BUFFER_FORCE_FINALIZE_AT
-    max_vehicles:     int = 20
-    roi_polygon:      Optional[np.ndarray] = None
 
 
 class ActiveBufferingStage:
@@ -135,11 +136,13 @@ class ActiveBufferingStage:
             if not buf.is_active():
                 continue
 
-            crop = self._safe_crop(frame, bbox)
-            if crop.size == 0:
+            roi, offset = self._safe_roi(frame, bbox, pad=_ROI_PAD)
+            if roi.size == 0:
                 continue
 
-            roi, offset = self._safe_roi(frame, bbox, pad=_ROI_PAD)
+            crop = self._crop_from_roi(roi, offset, bbox, frame.shape)
+            if crop.size == 0:
+                continue
 
             plate_bbox, plate_conf = _match_plate(bbox, plate_detections, frame.shape)
 
@@ -264,6 +267,27 @@ class ActiveBufferingStage:
         if x2 <= x1 or y2 <= y1:
             return np.empty((0, 0, 3))
         return frame[y1:y2, x1:x2].copy()
+
+    @staticmethod
+    def _crop_from_roi(
+        roi: np.ndarray,
+        roi_offset: Tuple[int, int],
+        bbox: BBox,
+        frame_shape,
+    ) -> np.ndarray:
+        """Return a zero-copy view of `bbox` inside the already-copied `roi`."""
+        fh, fw = frame_shape[:2]
+        cx1 = max(0, bbox[0]);  cy1 = max(0, bbox[1])
+        cx2 = min(fw, bbox[2]); cy2 = min(fh, bbox[3])
+        if cx2 <= cx1 or cy2 <= cy1:
+            return np.empty((0, 0, 3), dtype=roi.dtype)
+        ox, oy = roi_offset
+        rh, rw = roi.shape[:2]
+        lx1 = max(0, cx1 - ox);  ly1 = max(0, cy1 - oy)
+        lx2 = min(rw, cx2 - ox); ly2 = min(rh, cy2 - oy)
+        if lx2 <= lx1 or ly2 <= ly1:
+            return np.empty((0, 0, 3), dtype=roi.dtype)
+        return roi[ly1:ly2, lx1:lx2]
 
     @staticmethod
     def _safe_roi(

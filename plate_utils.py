@@ -16,7 +16,6 @@ Centralizing avoids the two copies silently disagreeing again.
 from __future__ import annotations
 
 import re
-import string
 from typing import Tuple
 
 import cv2
@@ -27,9 +26,6 @@ BBox = Tuple[int, int, int, int]
 # ── OCR confusion tables ──────────────────────────────────────────────────────
 CHAR_TO_INT = {'O': '0', 'D': '0', 'Q': '0', 'I': '1', 'L': '1', 'Z': '2', 'J': '3', 'A': '4', 'S': '5', 'G': '6', 'B': '8'}
 INT_TO_CHAR = {'0': 'O', '1': 'I', '2': 'Z', '3': 'J', '4': 'A', '5': 'S', '6': 'G', '7': 'T', '8': 'B'}
-
-_ALPHA_OK = set(string.ascii_uppercase) | set(INT_TO_CHAR.keys())
-_DIGIT_OK = set('0123456789') | set(CHAR_TO_INT.keys())
 
 # ── Indian vehicle registration plate formats & State Codes ────────────────────
 INDIAN_STATE_CODES = {
@@ -91,49 +87,6 @@ def fuzzy_match_state_code(code: str) -> str:
     return code
 
 
-# Standard format: SS DD L{1,3} DDDD
-_STANDARD_RE = re.compile(r'^[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4}$')
-_BH_RE       = re.compile(r'^[0-9]{2}BH[0-9]{4}[A-Z]{1,2}$')
-
-
-def license_complies_format(text: str) -> bool:
-    """Validates against Indian standard-series or BH-series plate formats."""
-    if not text or not (8 <= len(text) <= 10):
-        return False
-    return bool(_STANDARD_RE.match(text) or _BH_RE.match(text))
-
-
-def format_license(text: str) -> str:
-    """
-    Best-effort OCR-confusion correction for near-miss reads.
-    """
-    if license_complies_format(text):
-        return text
-
-    n = len(text)
-    for series_len in (1, 2, 3):
-        for rto_len in (1, 2):
-            total = 2 + rto_len + series_len + 4
-            if total != n:
-                continue
-            state   = text[0:2]
-            rto     = text[2:2 + rto_len]
-            series  = text[2 + rto_len: 2 + rto_len + series_len]
-            number  = text[2 + rto_len + series_len:]
-
-            fixed_state = fuzzy_match_state_code("".join(INT_TO_CHAR.get(c, c) for c in state))
-            fixed = (
-                fixed_state
-                + "".join(CHAR_TO_INT.get(c, c) for c in rto)
-                + "".join(INT_TO_CHAR.get(c, c) for c in series)
-                + "".join(CHAR_TO_INT.get(c, c) for c in number)
-            )
-            if license_complies_format(fixed):
-                return fixed
-
-    return text
-
-
 def soft_format_indian_plate(text: str) -> str:
     """
     Applies heuristic positional character correction without ever discarding
@@ -187,135 +140,12 @@ def clean_ocr_text(raw_text: str) -> str:
     return raw_text.upper().replace(" ", "").replace("-", "")
 
 
-# ── Image quality & Perspective Rectification ─────────────────────────────────
-
-def deskew_plate_crop(plate_crop: np.ndarray) -> np.ndarray:
-    """
-    Detects the angle/orientation of the license plate and applies perspective
-    rectification (homography / affine rotation) so text characters are upright.
-    """
-    if plate_crop is None or plate_crop.size == 0:
-        return plate_crop
-
-    try:
-        gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY) if plate_crop.ndim == 3 else plate_crop
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        edges = cv2.Canny(blurred, 50, 150)
-        
-        # Find contours
-        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            return plate_crop
-
-        # Find largest bounding quadrilateral
-        largest_cnt = max(contours, key=cv2.contourArea)
-        if cv2.contourArea(largest_cnt) < (plate_crop.shape[0] * plate_crop.shape[1] * 0.2):
-            return plate_crop
-
-        rect = cv2.minAreaRect(largest_cnt)
-        angle = rect[-1]
-
-        # OpenCV minAreaRect returns angle in [-90, 0] or [0, 90]
-        if angle < -45:
-            angle = -(90 + angle)
-        elif angle > 45:
-            angle = 90 - angle
-
-        # Only deskew if moderate tilt (avoid wild 90-deg rotations)
-        if abs(angle) > 1.5 and abs(angle) < 35.0:
-            h, w = plate_crop.shape[:2]
-            center = (w // 2, h // 2)
-            M = cv2.getRotationMatrix2D(center, angle, 1.0)
-            deskewed = cv2.warpAffine(
-                plate_crop, M, (w, h),
-                flags=cv2.INTER_CUBIC,
-                borderMode=cv2.BORDER_REPLICATE
-            )
-            return deskewed
-    except Exception:
-        pass
-
-    return plate_crop
-
-
 def laplacian_sharpness(crop: np.ndarray) -> float:
     """Higher = sharper. Used to drop blurry/occluded frames before OCR."""
     if crop is None or crop.size == 0:
         return 0.0
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
-
-
-def enhance_plate_crop_bilateral(
-    plate_crop: np.ndarray,
-    upscale_factor: float = 2.0,
-    min_width: int = 120,
-    min_height: int = 30,
-) -> np.ndarray:
-    """
-    Branch A: Grayscale + bilateral filter + Lanczos4 upscaling.
-    Smooths background noise while preserving crisp character stroke edges.
-    """
-    if plate_crop is None or plate_crop.size == 0:
-        return plate_crop
-
-    h, w = plate_crop.shape[:2]
-    scale = max(upscale_factor, min_width / max(w, 1), min_height / max(h, 1))
-    if scale > 1.0:
-        plate_crop = cv2.resize(
-            plate_crop,
-            (max(1, int(w * scale)), max(1, int(h * scale))),
-            interpolation=cv2.INTER_LANCZOS4,
-        )
-
-    gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY)
-    
-    # Thin the characters (text is black on white, so dilation expands the white background)
-    kernel = np.ones((2, 2), np.uint8)
-    thinned = cv2.dilate(gray, kernel, iterations=1)
-    
-    filtered = cv2.bilateralFilter(thinned, d=11, sigmaColor=17, sigmaSpace=17)
-
-    return cv2.cvtColor(filtered, cv2.COLOR_GRAY2BGR)
-
-
-def enhance_plate_crop_adaptive(
-    plate_crop: np.ndarray,
-    upscale_factor: float = 2.0,
-    min_width: int = 120,
-    min_height: int = 30,
-) -> np.ndarray:
-    """
-    Branch B: Adaptive Thresholding Binarization.
-    Normalizes lighting unevenness (shadows, glares) by thresholding locally.
-    """
-    if plate_crop is None or plate_crop.size == 0:
-        return plate_crop
-
-    h, w = plate_crop.shape[:2]
-    scale = max(upscale_factor, min_width / max(w, 1), min_height / max(h, 1))
-    if scale > 1.0:
-        plate_crop = cv2.resize(
-            plate_crop,
-            (max(1, int(w * scale)), max(1, int(h * scale))),
-            interpolation=cv2.INTER_LANCZOS4,
-        )
-
-    gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY)
-    
-    # Apply CLAHE to equalize local contrast
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
-    gray = clahe.apply(gray)
-    
-    # Adaptive thresholding
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 15, 5
-    )
-
-    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
-
-
-
 
 
 def plate_edge_density(plate_crop: np.ndarray) -> float:

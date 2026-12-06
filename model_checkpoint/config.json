@@ -52,7 +52,7 @@
     "tokenizer_class": null,
     "torchscript": false,
     "use_bfloat16": false,
-    "use_cache": false,
+    "use_cache": true,
     "use_learned_position_embeddings": true,
     "vocab_size": 39
   },

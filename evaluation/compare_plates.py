@@ -255,7 +255,10 @@ def main():
 
     # 2. Determine output directory
     if args.run:
-        run_dir = Path(args.run)
+        candidate = Path(args.run)
+        if not candidate.is_absolute() and not candidate.exists():
+            candidate = project_root / candidate
+        run_dir = candidate.resolve()
     else:
         try:
             run_dir = find_latest_output_dir(project_root)
@@ -281,8 +284,12 @@ def main():
     print("\n" + "=" * 68)
     print(f"  ALPR ACCURACY EVALUATION REPORT")
     print("=" * 68)
+    try:
+        display_run = run_dir.resolve().relative_to(project_root.resolve())
+    except ValueError:
+        display_run = run_dir
     print(f"  Ground Truth File : {actual_path.relative_to(project_root)}")
-    print(f"  Output Run        : {run_dir.relative_to(project_root)}")
+    print(f"  Output Run        : {display_run}")
     print(f"  Total Plates      : {results['total']}")
     print("-" * 68)
     print(f"  {'Actual Plate':<14} {'Matched Result':<16} {'Status':<15} {'Confidence'}")

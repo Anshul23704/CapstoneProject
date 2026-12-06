@@ -11,7 +11,7 @@ const PIPELINE_STAGES = [
   { id: 7, name: 'Track Buffer Queue', detail: 'Per-vehicle OCR reading hypothesis buffer' },
   { id: 8, name: 'Temporal Fusion', detail: 'Confidence-weighted character majority voting' },
   { id: 9, name: 'Syntax Verification', detail: 'Indian RTO regex & Levenshtein distance check' },
-  { id: 10, name: 'Video Annotation', detail: 'Trajectory-stitched MP4 bounding box export' },
+  { id: 10, name: 'Video Annotation', detail: 'Trajectory-stitched MP4 bounding box export (currently disabled)' },
 ];
 
 export default function StageTelemetry({ telemetry, isRunning, pipelineStatus = 'idle' }) {
@@ -30,6 +30,10 @@ export default function StageTelemetry({ telemetry, isRunning, pipelineStatus = 
 
   // Determine actual real-time status of each individual stage
   const getStageStatus = (stageId) => {
+    if (stageId === 10) {
+      return 'disabled';
+    }
+
     // 1. Initial / Standby state
     if (pipelineStatus === 'idle' || (!isRunning && frame === 0 && !isCompleted && !isStopped && !isError)) {
       return 'idle';
@@ -381,6 +385,7 @@ export default function StageTelemetry({ telemetry, isRunning, pipelineStatus = 
           const isDone = status === 'completed';
           const isStp = status === 'stopped';
           const isErr = status === 'error';
+          const isDisabled = status === 'disabled';
 
           let badgeClass = 'status-badge-slate';
           let dotClass = 'idle';
@@ -390,7 +395,14 @@ export default function StageTelemetry({ telemetry, isRunning, pipelineStatus = 
           let stageNumColor = '#64748b';
           let shadow = '0 1px 3px rgba(0,0,0,0.02)';
 
-          if (isActive) {
+          if (isDisabled) {
+            badgeClass = 'status-badge-slate';
+            dotClass = 'idle';
+            label = 'DISABLED';
+            cardBg = '#f8fafc';
+            borderColor = '#e2e8f0';
+            stageNumColor = '#94a3b8';
+          } else if (isActive) {
             badgeClass = 'status-badge-blue';
             dotClass = 'busy';
             label = 'ACTIVE';

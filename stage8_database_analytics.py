@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 @dataclass
 class DatabaseConfig:
     db_path:     str = "ocr_results.db"
-    echo_sql:    bool = False
 
 
 class DatabaseAnalyticsStage:
@@ -241,34 +240,32 @@ class DatabaseAnalyticsStage:
 
         df["created_at"] = pd.to_datetime(df["created_at"])
 
-        # 4-panel analytical summary
-        fig, axes = plt.subplots(2, 2, figsize=(15, 9))
+        # 3-panel analytical summary
+        fig, axes = plt.subplots(1, 3, figsize=(16, 5))
         fig.suptitle(
-            f"ALPR Pipeline Analytics & Preprocessing Comparison{f' — run {run_id}' if run_id else ''}",
+            f"ALPR Pipeline Analytics{f' — run {run_id}' if run_id else ''}",
             fontsize=14, fontweight="bold",
         )
 
         # Panel 1: Recognition Status Breakdown
         status_counts = df["status"].value_counts()
-        axes[0, 0].bar(status_counts.index, status_counts.values, color=["forestgreen", "crimson", "orange"])
-        axes[0, 0].set_title("Recognition Status Breakdown", fontsize=11, fontweight="bold")
-        axes[0, 0].set_ylabel("Count")
+        axes[0].bar(status_counts.index, status_counts.values, color=["forestgreen", "crimson", "orange"])
+        axes[0].set_title("Recognition Status Breakdown", fontsize=11, fontweight="bold")
+        axes[0].set_ylabel("Count")
 
-        axes[0, 1].axis("off")
-
-        # Panel 3: Confidence Comparison Boxplot / Histogram
+        # Panel 2: Confidence Distribution
         success_df = df[df["is_valid"] == 1]
-        if not success_df.empty and "conf_bilateral" in success_df.columns:
-            b_confs = success_df["conf_bilateral"].dropna()
-            axes[1, 0].hist(b_confs, bins=15, alpha=0.6, label="Bilateral", color="steelblue")
-            axes[1, 0].set_title("Confidence Distribution", fontsize=11, fontweight="bold")
-            axes[1, 0].set_xlabel("Confidence Score")
-            axes[1, 0].set_ylabel("Frequency")
-            axes[1, 0].legend()
+        if not success_df.empty and "confidence" in success_df.columns:
+            confs = success_df["confidence"].dropna()
+            axes[1].hist(confs, bins=15, alpha=0.7, label="TrOCR", color="steelblue")
+            axes[1].set_title("Confidence Distribution", fontsize=11, fontweight="bold")
+            axes[1].set_xlabel("Confidence Score")
+            axes[1].set_ylabel("Frequency")
+            axes[1].legend()
         else:
-            axes[1, 0].set_title("Confidence Distribution")
+            axes[1].set_title("Confidence Distribution")
 
-        # Panel 4: Top 10 Recognized Plates
+        # Panel 3: Top 10 Recognized Plates
         if not success_df.empty:
             top_plates = (
                 success_df.groupby("plate_text")["confidence"]
@@ -276,9 +273,9 @@ class DatabaseAnalyticsStage:
                 .sort_values(ascending=False)
                 .head(10)
             )
-            axes[1, 1].barh(top_plates.index, top_plates.values, color="teal")
-            axes[1, 1].set_title("Top 10 Fused Plates by Confidence", fontsize=11, fontweight="bold")
-            axes[1, 1].set_xlabel("Confidence")
+            axes[2].barh(top_plates.index, top_plates.values, color="teal")
+            axes[2].set_title("Top 10 Fused Plates by Confidence", fontsize=11, fontweight="bold")
+            axes[2].set_xlabel("Confidence")
 
         plt.tight_layout()
         out_path = str(Path(output_dir) / f"analytics{'_' + run_id if run_id else ''}.png")

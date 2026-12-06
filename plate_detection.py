@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Tuple, Union
 
 import numpy as np
 from ultralytics import YOLO
@@ -56,7 +56,9 @@ class PlateDetectionConfig:
     model_path:        str   = config.PLATE_MODEL_PATH
     conf_threshold:    float = config.PLATE_CONF_THRESHOLD
     device:            str   = config.DEVICE
-    imgsz:             int   = config.PLATE_DETECT_IMGSZ
+    imgsz:             Union[int, Tuple[int, int]] = config.PLATE_DETECT_IMGSZ
+    crop_top_ratio:    float = config.PLATE_CROP_TOP_RATIO
+    use_fp16:          bool  = config.YOLO_USE_FP16
     min_plate_area:    int   = config.MIN_PLATE_AREA
     min_aspect_ratio:  float = config.MIN_PLATE_ASPECT_RATIO
     max_aspect_ratio:  float = config.MAX_PLATE_ASPECT_RATIO
@@ -76,23 +78,34 @@ class PlateDetectionStage:
 
     def __init__(self, config: PlateDetectionConfig = PlateDetectionConfig()) -> None:
         self.cfg = config
+        self._is_pt = config.model_path.lower().endswith(".pt")
         logger.info("PlateDetectionStage: loading plate detector from %s", config.model_path)
-        self._model = YOLO(config.model_path)
-        self._model.to(config.device)
+        self._model = YOLO(config.model_path, task="detect")
+        if self._is_pt:
+            self._model.to(config.device)
 
     def process(self, frame: np.ndarray) -> List[PlateDetection]:
         """
-        Full-frame plate detection. imgsz is fixed to config.PLATE_DETECT_IMGSZ
-        (sized to comfortably cover the ingestion frame's long side — see
-        config.py) so every frame is detected at the same, known resolution
-        instead of a per-crop-dependent one.
+        Road-band plate detection. Crops off the top `crop_top_ratio` of the
+        frame (e.g. 1/3 sky/overhead in dashcam footage), runs detection at
+        config.PLATE_DETECT_IMGSZ, and offsets boxes back into full-frame coords.
         """
-        results = self._model(
-            frame,
-            conf=self.cfg.conf_threshold,
-            imgsz=self.cfg.imgsz,
-            verbose=False,
-        )[0]
+        y_offset = 0
+        detect_frame = frame
+        if 0.0 < self.cfg.crop_top_ratio < 0.9 and frame.shape[0] > 0:
+            candidate_offset = int(round(frame.shape[0] * self.cfg.crop_top_ratio))
+            if 0 < candidate_offset < frame.shape[0]:
+                y_offset = candidate_offset
+                detect_frame = frame[y_offset:, :]
+
+        infer_kwargs = {
+            "conf": self.cfg.conf_threshold,
+            "imgsz": self.cfg.imgsz,
+            "verbose": False,
+        }
+        if self._is_pt and self.cfg.use_fp16 and self.cfg.device == "cuda":
+            infer_kwargs.update(config.yolo_fp16_kwargs())
+        results = self._model(detect_frame, **infer_kwargs)[0]
 
         detections: List[PlateDetection] = []
         if results.boxes is None or len(results.boxes) == 0:
@@ -100,6 +113,8 @@ class PlateDetectionStage:
 
         for i in range(len(results.boxes)):
             x1, y1, x2, y2 = map(int, results.boxes.xyxy[i])
+            y1 += y_offset
+            y2 += y_offset
             conf = float(results.boxes.conf[i])
             w = max(1, x2 - x1)
             h = max(1, y2 - y1)

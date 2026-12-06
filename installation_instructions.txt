@@ -1,0 +1,168 @@
+================================================================================
+ALPR / Custom TrOCR Pipeline - Installation & Running Instructions
+================================================================================
+
+Tested on Python 3.12.6 (compatible with Python 3.10 - 3.12) across Windows,
+macOS (Apple Silicon MPS / Intel), and Linux.
+
+--------------------------------------------------------------------------------
+1. PREREQUISITES
+--------------------------------------------------------------------------------
+1) Python 3.12.6 (recommended) installed and available on your PATH.
+   - Check with:
+       macOS / Linux : python3 --version
+       Windows       : py -3.12 --version  (or: python --version)
+2) Node.js (v18+ recommended) and npm (needed for the React dashboard).
+   - Check with:
+       node -v
+       npm -v
+3) Verify the pre-packaged model files exist in the extracted folder:
+   - models/yolo11m.pt
+   - models/best.pt
+   - model_checkpoint/model.safetensors
+
+--------------------------------------------------------------------------------
+2. WHERE TO PUT INPUT VIDEOS
+--------------------------------------------------------------------------------
+Because the test video(s) are sent separately, place your video file(s)
+(.mp4, .avi, .mkv, or .mov) in ONE of the following locations:
+
+  Option A (Recommended before starting):
+    Copy the video file into the `dataset/` folder in the project root:
+      CapstoneCustomOCR/dataset/<your_video>.mp4
+    (For example, if you were sent `test3.mp4`, place it at:
+      CapstoneCustomOCR/dataset/test3.mp4)
+
+  Option B (Upload via the web UI):
+    Once the dashboard is running, drag & drop or browse for the video in the
+    web UI. Uploaded videos are automatically saved to `input/`.
+
+  (Optional) Ground-truth plates for evaluation:
+    If you also received ground-truth `.txt` plate lists, place them in:
+      CapstoneCustomOCR/evaluation/ActualPlates/<video_name>.txt
+    (`test1.txt`, `test2.txt`, and `test3.txt` are already included.)
+
+--------------------------------------------------------------------------------
+3. PYTHON VIRTUAL ENVIRONMENT (venv) & DEPENDENCY INSTALLATION
+--------------------------------------------------------------------------------
+Open a terminal in the project root folder (`CapstoneCustomOCR/`).
+
+--- A) macOS (Apple Silicon M1/M2/M3/M4 with MPS, or Intel) & Linux ---
+
+  1. Create and activate the virtual environment:
+       python3 -m venv .venv
+       source .venv/bin/activate
+
+  2. Upgrade pip and install dependencies:
+       python -m pip install --upgrade pip
+       pip install -r requirements.txt
+
+     (Linux with NVIDIA GPU: if PyTorch defaults to CPU on your distro, install
+      with CUDA 12.4 wheels instead:
+       pip install -r requirements-cuda.txt)
+
+--- B) Windows (Command Prompt / CMD) ---
+
+  1. Create and activate the virtual environment:
+       py -3.12 -m venv .venv
+       .venv\Scripts\activate
+
+     (If using PowerShell instead of CMD, activate with:
+       .\.venv\Scripts\Activate.ps1
+      If PowerShell blocks scripts, run:
+       Set-ExecutionPolicy -Scope CurrentUser RemoteSigned)
+
+  2. Upgrade pip and install dependencies:
+       python -m pip install --upgrade pip
+
+     Choose ONE of the following:
+       - If you have an NVIDIA GPU (CUDA 12.4):
+           pip install -r requirements-cuda.txt
+       - If you do NOT have an NVIDIA GPU (CPU-only):
+           pip install -r requirements.txt
+
+--- Faster Alternative (Optional) ---
+  If you have `uv` installed (https://docs.astral.sh/uv/), you can replace the
+  steps above with:
+    uv venv .venv --python 3.12
+    (activate .venv as shown above)
+    uv pip install -r requirements.txt          # or requirements-cuda.txt
+
+--- Backup Automated Scripts ---
+  As a backup only, `setup.sh` (macOS/Linux) and `setup.bat` (Windows; pass
+  `cuda` for GPU) are included in the root folder.
+
+--------------------------------------------------------------------------------
+4. VERIFY PYTHON SETUP & MODELS
+--------------------------------------------------------------------------------
+With `.venv` still activated, run:
+
+  python config.py
+  python test_engine.py
+
+Verify that `config.py` prints `EXISTS` for:
+  - VEHICLE_MODEL_PATH (models/yolo11m.pt)
+  - PLATE_MODEL_PATH   (models/best.pt)
+  - TROCR_MODEL_PATH   (model_checkpoint)
+  - SAMPLE_CROPS_DIR   (sample_crops)
+And check that `test_engine.py` loads TrOCR and prints predictions for the
+sample crops in `sample_crops/`.
+
+--------------------------------------------------------------------------------
+5. INSTALL REACT FRONTEND DEPENDENCIES
+--------------------------------------------------------------------------------
+From the project root:
+
+  cd frontend
+  npm install
+  cd ..
+
+--------------------------------------------------------------------------------
+6. RUNNING THE PIPELINE & DASHBOARD (TWO TERMINALS)
+--------------------------------------------------------------------------------
+You will run the FastAPI backend in Terminal 1 and the React UI in Terminal 2.
+
+  Terminal 1 (Backend API on port 8000):
+    1. Activate `.venv`:
+         macOS / Linux : source .venv/bin/activate
+         Windows CMD   : .venv\Scripts\activate
+    2. Start the server:
+         python server.py
+
+  Terminal 2 (React Frontend on port 3001):
+    1. Navigate to frontend and start:
+         cd frontend
+         npm start
+
+  Open your browser to:
+    http://127.0.0.1:3001
+
+  In the UI:
+    1. Click "Get Started" to enter the dashboard.
+    2. Select your video from the dropdown (from `dataset/` or `input/`) or
+       drop a video into the upload box.
+    3. Click "Start Pipeline".
+
+  Note: Stage 10 (annotated MP4 video export) is currently disabled in this
+  build; the UI will show Stage 10 as DISABLED. All plate detections, crops,
+  context images, CSVs (`Final_outputs.csv`, `results_rich.csv`), and SQLite
+  results (`results.db`) are saved under `output/<YYYYMMDD_HHMMSS>/`.
+
+--------------------------------------------------------------------------------
+7. OPTIONAL: CLI-ONLY RUN & ACCURACY EVALUATION
+--------------------------------------------------------------------------------
+To run without the web UI (with `.venv` activated):
+
+  macOS / Linux:
+    VIDEO_SOURCE="dataset/<your_video>.mp4" python main_pipeline.py
+
+  Windows CMD:
+    set VIDEO_SOURCE=dataset\<your_video>.mp4 && python main_pipeline.py
+
+  Windows PowerShell:
+    $env:VIDEO_SOURCE="dataset\<your_video>.mp4"; python main_pipeline.py
+
+To evaluate accuracy against ground-truth plates in `evaluation/ActualPlates/`:
+  python evaluation/compare_plates.py <video_name>
+  python evaluation/compare_plates.py <video_name> --run output/<YYYYMMDD_HHMMSS>
+================================================================================

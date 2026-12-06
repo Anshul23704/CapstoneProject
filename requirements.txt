@@ -1,13 +1,25 @@
-opencv-python
-numpy
-pandas
-scipy
-matplotlib
-ultralytics
-supervision
-easyocr
-torch>=2.0.0
-torchvision>=0.15.0
-transformers>=4.30.0
-safetensors>=0.3.0
-pillow>=9.0.0
+# Verified on Python 3.12.6 (compatible with Python 3.10 - 3.12)
+# Standard install (macOS Apple Silicon MPS, Linux, or CPU):
+#   pip install -r requirements.txt
+# Windows/Linux NVIDIA CUDA GPU install:
+#   pip install -r requirements-cuda.txt
+
+opencv-python>=4.9.0
+numpy>=1.26.0,<=2.3.5
+pandas>=2.1.0
+scipy>=1.11.0
+matplotlib>=3.8.0
+ultralytics>=8.4.0
+supervision>=0.22.0
+lapx>=0.5.5
+torch>=2.2.0
+torchvision>=0.17.0
+coremltools>=8.0; sys_platform == "darwin"
+onnxruntime>=1.17.0
+transformers>=4.40.0
+safetensors>=0.4.0
+pillow>=10.0.0
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.6.0
+python-multipart>=0.0.9

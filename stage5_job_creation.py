@@ -57,6 +57,9 @@ class JobCreationStage:
         # are always preferred, and only fall back to plate-less frames if a
         # vehicle's ENTIRE track never got one (so it still gets *a* result
         # rather than being silently dropped).
+        plated_frames: List[FrameEntry] = [f for f in fv.frames if f.plate_bbox is not None]
+        candidates = plated_frames if plated_frames else list(fv.frames)
+
         def _rank_key(f: FrameEntry):
             has_plate = f.plate_bbox is not None
             if has_plate and f.plate_bbox is not None:
@@ -65,31 +68,27 @@ class JobCreationStage:
                 plate_area = float(pw * ph)
             else:
                 plate_area = 1.0
-            sharpness = self._sharpness(f.crop)
+            sharpness = self._get_sharpness(f)
             # Rank by plate presence first, then combined resolution (plate area) & sharpness score
             score = (np.sqrt(plate_area) * sharpness * (f.plate_conf if has_plate else 0.5))
             return (has_plate, score)
 
-        scored = sorted(fv.frames, key=_rank_key, reverse=True)
-
-        plated_frames: List[FrameEntry] = [f for f in scored if f.plate_bbox is not None]
+        scored = sorted(candidates, key=_rank_key, reverse=True)
 
         # Within the plated frames, still respect the blur gate (Slide 5/17's
         # "actively drop blurry/occluded frames before OCR" commitment) —
         # fall back to the full plated set if every plated frame is blurry,
         # and fall back further to the unplated set only if there was no
         # plate detection anywhere in the track.
-        sharp_plated = [f for f in plated_frames if self._sharpness(f.crop) >= self.cfg.blur_threshold]
-        if sharp_plated:
-            pool = sharp_plated
-        elif plated_frames:
-            pool = plated_frames
+        if plated_frames:
+            sharp_plated = [f for f in scored if self._get_sharpness(f) >= self.cfg.blur_threshold]
+            pool = sharp_plated if sharp_plated else scored
         else:
             pool = scored  # no plate ever detected on this track — best-effort fallback
 
         selected = pool[: self.cfg.top_k]
 
-        best_sharpness = self._sharpness(selected[0].crop) if selected else 0.0
+        best_sharpness = self._get_sharpness(selected[0]) if selected else 0.0
         low_quality = best_sharpness < self.cfg.blur_threshold
 
         job = ProcessingJob(
@@ -120,3 +119,8 @@ class JobCreationStage:
     @staticmethod
     def _sharpness(crop: np.ndarray) -> float:
         return laplacian_sharpness(crop)
+
+    def _get_sharpness(self, entry: FrameEntry) -> float:
+        if entry.sharpness is None:
+            entry.sharpness = self._sharpness(entry.crop)
+        return entry.sharpness

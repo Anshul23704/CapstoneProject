@@ -16,6 +16,8 @@ any machine/CI box, not just the one with an E:\\ drive.
 """
 from __future__ import annotations
 
+from functools import lru_cache
+import importlib.util
 import os
 
 # Ensure Transformers only uses PyTorch (disables broken/partial TensorFlow checks)
@@ -58,7 +60,6 @@ TROCR_MODEL_PATH = os.getenv(
     "TROCR_MODEL_PATH",
     _find_first_existing(
         os.path.join(PROJECT_ROOT, "model_checkpoint"),
-        os.path.join(PROJECT_ROOT, "trocr_integration_package", "model_checkpoint"),
         default=os.path.join(PROJECT_ROOT, "model_checkpoint"),
     )
 )
@@ -67,30 +68,83 @@ SAMPLE_CROPS_DIR = os.getenv(
     "SAMPLE_CROPS_DIR",
     _find_first_existing(
         os.path.join(PROJECT_ROOT, "sample_crops"),
-        os.path.join(PROJECT_ROOT, "trocr_integration_package", "sample_crops"),
         default=os.path.join(PROJECT_ROOT, "sample_crops"),
     )
 )
 
+def _has_module(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
+@lru_cache(maxsize=1)
+def _yolo_fp16_item() -> tuple[str, int | bool]:
+    try:
+        from ultralytics.cfg import DEFAULT_CFG
+
+        if hasattr(DEFAULT_CFG, "quantize") or (isinstance(DEFAULT_CFG, dict) and "quantize" in DEFAULT_CFG):
+            return ("quantize", 16)
+    except Exception:
+        pass
+    return ("half", True)
+
+
+def yolo_fp16_kwargs() -> dict[str, int | bool]:
+    """Return Ultralytics FP16 kwarg (`quantize=16` on modern Ultralytics, else legacy `half=True`)."""
+    key, val = _yolo_fp16_item()
+    return {key: val}
+
+
+def _select_yolo_model(stem: str, fallback_candidates: tuple[str, ...], default: str) -> str:
+    """
+    Pick the fastest runnable YOLO artifact for the current OS & accelerator:
+      - macOS MPS  : PyTorch (.pt) (CoreML .mlpackage disabled to preserve accuracy)
+      - NVIDIA CUDA: TensorRT FP16 (.engine) -> PyTorch (.pt, FP16) -> ONNX (.onnx)
+      - CPU        : OpenVINO (*_openvino_model) -> ONNX (.onnx) -> PyTorch (.pt)
+    """
+    candidates: list[str] = []
+    if DEVICE == "mps":
+        candidates.extend(fallback_candidates)
+    elif DEVICE == "cuda":
+        if _has_module("tensorrt"):
+            candidates.append(os.path.join(MODEL_DIR, f"{stem}.engine"))
+        candidates.extend(fallback_candidates)
+        if _has_module("onnxruntime"):
+            candidates.append(os.path.join(MODEL_DIR, f"{stem}.onnx"))
+    else:
+        if _has_module("openvino"):
+            candidates.append(os.path.join(MODEL_DIR, f"{stem}_openvino_model"))
+        if _has_module("onnxruntime"):
+            candidates.append(os.path.join(MODEL_DIR, f"{stem}.onnx"))
+        candidates.extend(fallback_candidates)
+    return _find_first_existing(*candidates, default=default)
+
+
 # ── Vehicle and Plate YOLO Detectors ──────────────────────────────────────────
 VEHICLE_MODEL_PATH = os.getenv(
     "VEHICLE_MODEL_PATH",
-    _find_first_existing(
-        os.path.join(MODEL_DIR, "yolo11m.pt"),
-        os.path.join(PROJECT_ROOT, "yolo11m.pt"),
+    _select_yolo_model(
+        "yolo11m",
+        (
+            os.path.join(MODEL_DIR, "yolo11m.pt"),
+            os.path.join(PROJECT_ROOT, "yolo11m.pt"),
+        ),
         default="yolo11m.pt",
-    )
+    ),
 )
 
+_PLATE_STEM = "best_640x1280" if float(os.getenv("PLATE_CROP_TOP_RATIO", str(1.0 / 3.0))) >= 0.30 else "best"
 PLATE_MODEL_PATH = os.getenv(
     "PLATE_MODEL_PATH",
-    _find_first_existing(
-        os.path.join(MODEL_DIR, "license_plate_yolo26m-3", "weights", "best.pt"),
-        os.path.join(MODEL_DIR, "best.pt"),
-        os.path.join(PROJECT_ROOT, "models", "best.pt"),
-        os.path.join(PROJECT_ROOT, "best.pt"),
+    _select_yolo_model(
+        _PLATE_STEM,
+        (
+            os.path.join(MODEL_DIR, "license_plate_yolo26m-3", "weights", "best.pt"),
+            os.path.join(MODEL_DIR, "best.pt"),
+            os.path.join(PROJECT_ROOT, "models", "best.pt"),
+            os.path.join(PROJECT_ROOT, "best.pt"),
+        ),
         default=os.path.join(MODEL_DIR, "best.pt"),
-    )
+    ),
 )
 
 # ── Video Source (Input) ──────────────────────────────────────────────────────
@@ -114,10 +168,13 @@ VEHICLE_CLASS_IDS = {2, 3, 5, 7}   # Cars, Bikes, Buses, Trucks
 # ── Detection / tracking ──────────────────────────────────────────────────────
 DETECTION_CONF_THRESHOLD = 0.25
 DETECTION_IOU_THRESHOLD  = 0.45
-MAX_FRAME_SIZE            = 1920   # resize cap before detection (GPU memory)
+VEHICLE_DETECT_IMGSZ     = 640
+YOLO_USE_FP16            = os.getenv("YOLO_USE_FP16", "false").lower() in ("true", "1", "yes")
+CONCURRENT_DETECTORS     = os.getenv("CONCURRENT_DETECTORS", "true").lower() in ("true", "1", "yes")
+MAX_FRAME_SIZE           = 1920   # resize cap before detection (GPU memory)
 
-TRACK_BUFFER            = 90     # 90 frames (~3.0s at 30fps) persistence buffer
-TRACK_MATCH_THRESHOLD   = 0.45   # relaxed threshold to maintain tracks during fast motion / pan
+TRACK_BUFFER            = 90     # DEAD / UNUSED: BoT-SORT uses ultralytics botsort.yaml defaults; not passed to model.track()
+TRACK_MATCH_THRESHOLD   = 0.45   # DEAD / UNUSED: BoT-SORT uses ultralytics botsort.yaml defaults; not passed to model.track()
 
 # ── Buffering (Stage 3) ───────────────────────────────────────────────────────
 # Unlimited buffering: a vehicle keeps all its frames until it leaves the scene.
@@ -158,16 +215,26 @@ BLUR_THRESHOLD  = 80.0   # Laplacian variance below this = too blurry/occluded
 # track happens afterward in Stage 3, in full-frame coordinates only — no
 # ROI offsets anywhere, which removes the entire class of coordinate bugs
 # the last two tuning passes were fighting.
+# Optional static top-crop ratio for dashcam footage (removes sky/overhead region
+# while preserving full bottom road-band height and full horizontal resolution).
+PLATE_CROP_TOP_RATIO = float(os.getenv("PLATE_CROP_TOP_RATIO", str(1.0 / 3.0)))
 PLATE_CONF_THRESHOLD = 0.30
 # Ingestion frames run at native resolution (target_resolution=None).
-# imgsz=1280 or 1920 covers native resolution cleanly.
-PLATE_DETECT_IMGSZ   = 1280
+# When top 1/3rd is cropped (4:3 2592x1944 -> 2592x1296), rectangular 640x1280
+# preserves full 1280px plate width while cutting vertical compute in half.
+_USE_RECT_ROAD_MODEL = PLATE_CROP_TOP_RATIO >= 0.30
+PLATE_DETECT_IMGSZ: int | tuple[int, int] = (640, 1280) if _USE_RECT_ROAD_MODEL else 1280
+if (
+    not PLATE_MODEL_PATH.lower().endswith(".pt")
+    and "640x1280" not in os.path.basename(PLATE_MODEL_PATH)
+):
+    PLATE_DETECT_IMGSZ = 1280
 MIN_PLATE_AREA        = 80   # px^2
 MIN_PLATE_ASPECT_RATIO = 1.10  # allows 2-line square plates (~1.1-1.3) while rejecting extreme square/vertical artifacts
 MAX_PLATE_ASPECT_RATIO = 5.5   # filters out overly wide trim strips
 
 PLATE_PADDING        = 10   # px padding added around the matched plate box before crop/enhance
-PLATE_UPSCALE_FACTOR = 2.0
+PLATE_UPSCALE_FACTOR = 2.0  # DEAD / UNUSED: legacy EasyOCR crop upscaling factor; TrOCR takes raw crops directly
 
 # Slide 5 panel-feedback commitment: association is by Intersection-over-Area
 # (of the plate box), not strict containment. Threshold kept moderate (not
@@ -188,9 +255,11 @@ VEHICLE_BBOX_ASSOC_EXPAND = 0.12
 
 # ── Worker pool / OCR (Stage 6) ────────────────────────────────────────────────
 # TrOCR model runs batched inference per vehicle track.
-NUM_WORKERS = int(os.getenv("NUM_WORKERS", "3"))     # concurrent worker threads for crop preparation and dispatch
+# TEMPORARY: 1 worker avoids loading 3x TrOCR checkpoints & GPU/MPS contention.
+# Revisit once decoupled CPU prep + single batched GPU worker (or option E) is in place.
+NUM_WORKERS = int(os.getenv("NUM_WORKERS", "1"))     # concurrent worker threads for crop preparation and dispatch
 TROCR_MIN_CONF_THRESHOLD = float(os.getenv("TROCR_MIN_CONF_THRESHOLD", "0.35"))  # Minimum confidence to accept a raw TrOCR candidate
-TROCR_USE_FP16 = os.getenv("TROCR_USE_FP16", "true").lower() in ("true", "1", "yes")
+TROCR_USE_FP16 = os.getenv("TROCR_USE_FP16", "false").lower() in ("true", "1", "yes")
 
 # ── Temporal fusion (Stage 7) ─────────────────────────────────────────────────
 MIN_READINGS_FOR_FUSION = int(os.getenv("MIN_READINGS_FOR_FUSION", "2"))
@@ -198,6 +267,9 @@ MIN_READINGS_FOR_FUSION = int(os.getenv("MIN_READINGS_FOR_FUSION", "2"))
 # ── Final Outputs Filtering ───────────────────────────────────────────────────
 FINAL_OUTPUT_CONF_THRESHOLD = float(os.getenv("FINAL_OUTPUT_CONF_THRESHOLD", "0.20"))  # Minimum confidence required for high-confidence final output table
 HIGH_CONF_CROP_THRESHOLD = float(os.getenv("HIGH_CONF_CROP_THRESHOLD", "0.40"))     # Threshold for routing plate crops to the high confidence folder
+SAVE_CROPS = os.getenv("SAVE_CROPS", "true").lower() in ("true", "1", "yes")
+SAVE_ALL_CROPS = os.getenv("SAVE_ALL_CROPS", "false").lower() in ("true", "1", "yes")
+PNG_COMPRESSION = int(os.getenv("PNG_COMPRESSION", "1"))
 
 
 def print_config_summary() -> None:

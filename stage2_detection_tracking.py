@@ -19,8 +19,8 @@ class DetectionConfig:
     model_path: str = config.VEHICLE_MODEL_PATH
     conf_threshold: float = config.DETECTION_CONF_THRESHOLD
     iou_threshold: float = config.DETECTION_IOU_THRESHOLD
-    track_buffer: int = config.TRACK_BUFFER
-    match_threshold: float = config.TRACK_MATCH_THRESHOLD
+    imgsz: int = config.VEHICLE_DETECT_IMGSZ
+    use_fp16: bool = config.YOLO_USE_FP16
     device: str = config.DEVICE
     max_frame_size: int = config.MAX_FRAME_SIZE
     # FIX: this used to be hardcoded to {2, 5, 7} inside _detect() while
@@ -42,15 +42,18 @@ class DetectionTrackingStage:
 
     def __init__(self, config: DetectionConfig) -> None:
         self.cfg = config
-
-        self._model = YOLO(config.model_path)
-        self._model.to(config.device)
-
-        self._model.to(config.device)
+        self._is_pt = config.model_path.lower().endswith(".pt")
+        self._model = YOLO(config.model_path, task="detect")
+        if self._is_pt:
+            self._model.to(config.device)
 
     def process(self, frame: np.ndarray) -> Dict[int, BBox]:
         orig_h, orig_w = frame.shape[:2]
-        detect_frame, scale = self._maybe_resize(frame)
+        if self.cfg.max_frame_size <= self.cfg.imgsz:
+            detect_frame, scale = self._maybe_resize(frame)
+        else:
+            # Skip intermediate resize to 1920 when YOLO directly resizes to imgsz=640.
+            detect_frame, scale = frame, 1.0
 
         tracked_detections = self._detect(detect_frame)
 
@@ -74,14 +77,18 @@ class DetectionTrackingStage:
 
     def _detect(self, frame: np.ndarray):
         try:
-            results = self._model.track(
-                frame,
-                conf=self.cfg.conf_threshold,
-                iou=self.cfg.iou_threshold,
-                tracker="botsort.yaml",
-                persist=True,
-                verbose=False,
-            )[0]
+            track_kwargs = {
+                "conf": self.cfg.conf_threshold,
+                "iou": self.cfg.iou_threshold,
+                "imgsz": self.cfg.imgsz,
+                "classes": sorted(self.cfg.vehicle_class_ids),
+                "tracker": "botsort.yaml",
+                "persist": True,
+                "verbose": False,
+            }
+            if self._is_pt and self.cfg.use_fp16 and self.cfg.device == "cuda":
+                track_kwargs.update(config.yolo_fp16_kwargs())
+            results = self._model.track(frame, **track_kwargs)[0]
 
             detections = sv.Detections.from_ultralytics(results)
 

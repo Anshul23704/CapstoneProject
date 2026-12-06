@@ -64,9 +64,10 @@ DATASET_DIR = os.path.join(config.PROJECT_ROOT, "dataset")
 os.makedirs(INPUT_DIR, exist_ok=True)
 os.makedirs(DATASET_DIR, exist_ok=True)
 
-# ── Mount static files for crops, artifacts, and video preview ────────────────
+# ── Mount static files for crops, artifacts, and input videos ─────────────────
 app.mount("/outputs", StaticFiles(directory=config.OUTPUT_ROOT), name="outputs")
-app.mount("/inputs", StaticFiles(directory=config.PROJECT_ROOT), name="inputs")
+app.mount("/inputs/input", StaticFiles(directory=INPUT_DIR), name="inputs_input")
+app.mount("/inputs/dataset", StaticFiles(directory=DATASET_DIR), name="inputs_dataset")
 
 
 # ── Global Pipeline State & Event Bus ─────────────────────────────────────────
@@ -172,29 +173,81 @@ class PipelineState:
 pipeline_state = PipelineState()
 
 
+def _resolve_safe_run_dir(run_id: str) -> Path:
+    """Resolve `run_id` strictly inside OUTPUT_ROOT, rejecting traversal attempts."""
+    if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid run_id.")
+    out_root = Path(config.OUTPUT_ROOT).resolve()
+    run_dir = (out_root / run_id).resolve()
+    if run_dir.parent != out_root or not run_dir.exists() or not run_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return run_dir
+
+
+def _resolve_safe_video_path(raw_source: Optional[str]) -> str:
+    """Resolve and validate a video source path within allowed project video folders."""
+    allowed_exts = (".mp4", ".avi", ".mkv", ".mov")
+    candidate_raw = (raw_source or config.VIDEO_SOURCE).strip()
+    if not candidate_raw:
+        raise HTTPException(status_code=400, detail="No video source specified.")
+
+    candidate_path = Path(candidate_raw)
+    if not candidate_path.is_absolute():
+        candidate_path = Path(config.PROJECT_ROOT) / candidate_path
+
+    if not candidate_path.exists():
+        base_name = Path(candidate_raw.replace("\\", "/")).name
+        for base in (INPUT_DIR, DATASET_DIR, config.PROJECT_ROOT):
+            alt = Path(base) / base_name
+            if alt.exists() and alt.is_file():
+                candidate_path = alt
+                break
+
+    if not candidate_path.exists() or not candidate_path.is_file():
+        missing_name = Path(candidate_raw.replace("\\", "/")).name
+        raise HTTPException(status_code=404, detail=f"Video file not found: {missing_name}")
+
+    resolved = candidate_path.resolve()
+    allowed_roots = [Path(INPUT_DIR).resolve(), Path(DATASET_DIR).resolve(), Path(config.PROJECT_ROOT).resolve()]
+    in_allowed_dir = (
+        resolved.parent in allowed_roots
+        or Path(INPUT_DIR).resolve() in resolved.parents
+        or Path(DATASET_DIR).resolve() in resolved.parents
+    )
+    if not in_allowed_dir or resolved.suffix.lower() not in allowed_exts:
+        raise HTTPException(status_code=400, detail="Invalid or unsupported video path.")
+
+    return str(resolved)
+
+
 # ── Helper: Format file paths to web URLs ─────────────────────────────────────
 def to_web_url(local_path: str, run_id: str = "") -> str:
-    """Converts a local file path into a browser-accessible URL."""
+    """Converts a local file path (absolute or project-relative) into a browser-accessible URL."""
     if not local_path:
         return ""
-    norm = os.path.abspath(local_path).replace("\\", "/")
+    if local_path.startswith(("/outputs/", "/inputs/")):
+        return local_path
+    resolved = local_path if os.path.isabs(local_path) else os.path.join(config.PROJECT_ROOT, local_path)
+    norm = os.path.abspath(resolved).replace("\\", "/")
     out_root = os.path.abspath(config.OUTPUT_ROOT).replace("\\", "/")
-    proj_root = os.path.abspath(config.PROJECT_ROOT).replace("\\", "/")
+    in_root = os.path.abspath(INPUT_DIR).replace("\\", "/")
+    ds_root = os.path.abspath(DATASET_DIR).replace("\\", "/")
 
-    if norm.startswith(out_root):
+    if norm.startswith(out_root + "/") or norm == out_root:
         rel = norm[len(out_root):].lstrip("/")
         return f"/outputs/{rel}"
-    elif norm.startswith(proj_root):
-        rel = norm[len(proj_root):].lstrip("/")
-        return f"/inputs/{rel}"
+    if norm.startswith(in_root + "/") or norm == in_root:
+        rel = norm[len(in_root):].lstrip("/")
+        return f"/inputs/input/{rel}"
+    if norm.startswith(ds_root + "/") or norm == ds_root:
+        rel = norm[len(ds_root):].lstrip("/")
+        return f"/inputs/dataset/{rel}"
     return local_path
 
 
 # ── Schemas ───────────────────────────────────────────────────────────────────
 class PipelineStartRequest(BaseModel):
     video_source: Optional[str] = None
-    conf_threshold: Optional[float] = None
-    vehicle_classes: Optional[List[int]] = None
 
 
 # ── REST Endpoints ────────────────────────────────────────────────────────────
@@ -220,22 +273,24 @@ def list_available_videos():
     videos = []
     seen = set()
 
+    allowed_exts = {".mp4", ".avi", ".mkv", ".mov"}
     search_dirs = [INPUT_DIR, DATASET_DIR, config.PROJECT_ROOT]
     for d in search_dirs:
         if not os.path.exists(d):
             continue
-        for ext in ("*.mp4", "*.avi", "*.mkv", "*.mov"):
-            for p in Path(d).glob(ext):
-                abs_str = str(p.resolve())
-                if abs_str not in seen:
-                    seen.add(abs_str)
-                    videos.append({
-                        "name": p.name,
-                        "path": abs_str,
-                        "relative_path": os.path.relpath(abs_str, config.PROJECT_ROOT).replace("\\", "/"),
-                        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-                        "folder": p.parent.name,
-                    })
+        for p in Path(d).iterdir():
+            if not p.is_file() or p.suffix.lower() not in allowed_exts:
+                continue
+            abs_str = str(p.resolve())
+            if abs_str not in seen:
+                seen.add(abs_str)
+                videos.append({
+                    "name": p.name,
+                    "path": abs_str,
+                    "relative_path": os.path.relpath(abs_str, config.PROJECT_ROOT).replace("\\", "/"),
+                    "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                    "folder": p.parent.name,
+                })
 
     videos.sort(key=lambda v: (v["folder"] != "input", v["name"]))
     return {"videos": videos}
@@ -244,10 +299,18 @@ def list_available_videos():
 @app.post("/api/upload")
 async def upload_video(file: UploadFile = File(...)):
     """Uploads a video to the input/ folder for immediate processing."""
-    if not file.filename.lower().endswith((".mp4", ".avi", ".mkv", ".mov")):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename.")
+
+    safe_name = Path(file.filename.replace("\\", "/")).name.strip()
+    if not safe_name or safe_name in (".", "..") or not safe_name.lower().endswith((".mp4", ".avi", ".mkv", ".mov")):
         raise HTTPException(status_code=400, detail="Only video files (.mp4, .avi, .mkv, .mov) are supported.")
 
-    dest_path = os.path.join(INPUT_DIR, file.filename)
+    input_root = Path(INPUT_DIR).resolve()
+    dest_path = (input_root / safe_name).resolve()
+    if dest_path.parent != input_root:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
     try:
         with open(dest_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
@@ -256,8 +319,9 @@ async def upload_video(file: UploadFile = File(...)):
 
     return {
         "message": "Upload successful",
-        "filename": file.filename,
-        "path": os.path.abspath(dest_path),
+        "filename": safe_name,
+        "path": str(dest_path),
+        "relative_path": f"input/{safe_name}",
         "size_mb": round(os.path.getsize(dest_path) / (1024 * 1024), 2),
     }
 
@@ -271,17 +335,7 @@ def start_pipeline(req: PipelineStartRequest):
             content={"error": "Pipeline is already running.", "run_id": pipeline_state.current_run_id},
         )
 
-    video_to_run = req.video_source or config.VIDEO_SOURCE
-    if not os.path.exists(video_to_run):
-        # Flexible resolution across input/ and dataset/ folders
-        for base in [config.PROJECT_ROOT, INPUT_DIR, DATASET_DIR]:
-            candidate = os.path.join(base, os.path.basename(video_to_run))
-            if os.path.exists(candidate):
-                video_to_run = candidate
-                break
-
-    if not os.path.exists(video_to_run):
-        raise HTTPException(status_code=404, detail=f"Video file not found at: {video_to_run}")
+    video_to_run = _resolve_safe_video_path(req.video_source)
 
     stop_event = threading.Event()
     pipeline_state.is_running = True
@@ -429,9 +483,7 @@ def list_runs():
 @app.get("/api/runs/{run_id}/results")
 def get_run_results(run_id: str):
     """Parses and returns structured Final_outputs.csv for a specific run with resolved image crops."""
-    run_dir = Path(config.OUTPUT_ROOT) / run_id
-    if not run_dir.exists():
-        raise HTTPException(status_code=404, detail="Run not found.")
+    run_dir = _resolve_safe_run_dir(run_id)
 
     final_csv = run_dir / "Final_outputs.csv"
     if not final_csv.exists():
@@ -566,9 +618,7 @@ def get_high_confidence_crops(run_id: str):
     (track ID, frame number, recognized plate text, confidence score, timestamps).
     """
     import re
-    run_dir = Path(config.OUTPUT_ROOT) / run_id
-    if not run_dir.exists():
-        raise HTTPException(status_code=404, detail="Run not found.")
+    run_dir = _resolve_safe_run_dir(run_id)
 
     high_conf_dir = run_dir / "plate_crops_high_confidence"
     if not high_conf_dir.exists():
