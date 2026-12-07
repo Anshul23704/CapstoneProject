@@ -16,7 +16,7 @@ Centralizing avoids the two copies silently disagreeing again.
 from __future__ import annotations
 
 import re
-from typing import Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -159,6 +159,45 @@ def plate_edge_density(plate_crop: np.ndarray) -> float:
     gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY) if plate_crop.ndim == 3 else plate_crop
     edges = cv2.Canny(gray, 50, 150)
     return float(np.count_nonzero(edges) / max(1, edges.size))
+
+
+def extract_plate_crop(
+    frame_entry,
+    padding: Optional[int] = None,
+    padding_ratio: float = 0.08,
+    min_padding: int = 4,
+    max_padding: int = 14,
+) -> Optional[np.ndarray]:
+    """Extract proportionally padded plate crop from a buffered FrameEntry ROI."""
+    roi = frame_entry.full_frame
+    plate_bbox = frame_entry.plate_bbox
+    if roi is None or roi.size == 0 or plate_bbox is None:
+        return None
+
+    ox, oy = frame_entry.roi_offset
+    px1, py1, px2, py2 = plate_bbox
+    rh, rw = roi.shape[:2]
+
+    lx1 = max(0, px1 - ox)
+    ly1 = max(0, py1 - oy)
+    lx2 = min(rw, px2 - ox)
+    ly2 = min(rh, py2 - oy)
+
+    if lx2 <= lx1 or ly2 <= ly1:
+        return None
+
+    if padding is None:
+        plate_h = max(1, py2 - py1)
+        pad = max(min_padding, min(max_padding, int(round(plate_h * padding_ratio))))
+    else:
+        pad = padding
+
+    lx1 = max(0, lx1 - pad)
+    ly1 = max(0, ly1 - pad)
+    lx2 = min(rw, lx2 + pad)
+    ly2 = min(rh, ly2 + pad)
+
+    return roi[ly1:ly2, lx1:lx2].copy()
 
 
 # ── Geometry ───────────────────────────────────────────────────────────────────

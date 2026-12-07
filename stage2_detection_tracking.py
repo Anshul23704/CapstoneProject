@@ -1,7 +1,7 @@
 from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, List, Sequence, Set, Tuple
 import numpy as np
 import cv2
 from ultralytics import YOLO
@@ -48,21 +48,38 @@ class DetectionTrackingStage:
             self._model.to(config.device)
 
     def process(self, frame: np.ndarray) -> Dict[int, BBox]:
-        orig_h, orig_w = frame.shape[:2]
-        if self.cfg.max_frame_size <= self.cfg.imgsz:
-            detect_frame, scale = self._maybe_resize(frame)
-        else:
-            # Skip intermediate resize to 1920 when YOLO directly resizes to imgsz=640.
-            detect_frame, scale = frame, 1.0
+        return self.process_batch([frame])[0]
 
-        tracked_detections = self._detect(detect_frame)
+    def process_batch(self, frames: Sequence[np.ndarray]) -> List[Dict[int, BBox]]:
+        """Run batched vehicle detection followed by causal per-frame BoT-SORT tracking."""
+        if not frames:
+            return []
 
-        if tracked_detections is None:
-            return {}
+        detect_frames: List[np.ndarray] = []
+        meta: List[Tuple[float, int, int]] = []
+        use_resize = self.cfg.max_frame_size <= self.cfg.imgsz
+        for frame in frames:
+            orig_h, orig_w = frame.shape[:2]
+            if use_resize:
+                detect_frame, scale = self._maybe_resize(frame)
+            else:
+                # Skip intermediate resize to 1920 when YOLO directly resizes to imgsz=640.
+                detect_frame, scale = frame, 1.0
+            detect_frames.append(detect_frame)
+            meta.append((scale, orig_w, orig_h))
 
-        logger.debug("Tracker IDs: %s", tracked_detections.tracker_id)
+        tracked_batch = self._detect_batch(detect_frames)
+        if tracked_batch is None:
+            return [{} for _ in frames]
 
-        return self._to_dict(tracked_detections, scale=scale, orig_w=orig_w, orig_h=orig_h)
+        output: List[Dict[int, BBox]] = []
+        for tracked_detections, (scale, orig_w, orig_h) in zip(tracked_batch, meta):
+            if tracked_detections is None:
+                output.append({})
+                continue
+            logger.debug("Tracker IDs: %s", tracked_detections.tracker_id)
+            output.append(self._to_dict(tracked_detections, scale=scale, orig_w=orig_w, orig_h=orig_h))
+        return output
 
     def _maybe_resize(self, frame: np.ndarray) -> Tuple[np.ndarray, float]:
         h, w = frame.shape[:2]
@@ -75,7 +92,7 @@ class DetectionTrackingStage:
             return frame, scale
         return frame, 1.0
 
-    def _detect(self, frame: np.ndarray):
+    def _detect_batch(self, frames: Sequence[np.ndarray]):
         try:
             track_kwargs = {
                 "conf": self.cfg.conf_threshold,
@@ -88,13 +105,16 @@ class DetectionTrackingStage:
             }
             if self._is_pt and self.cfg.use_fp16 and self.cfg.device == "cuda":
                 track_kwargs.update(config.yolo_fp16_kwargs())
-            results = self._model.track(frame, **track_kwargs)[0]
+            source = list(frames) if len(frames) > 1 else frames[0]
+            results_list = self._model.track(source, **track_kwargs)
 
-            detections = sv.Detections.from_ultralytics(results)
-
-            mask = np.isin(detections.class_id, list(self.cfg.vehicle_class_ids))
-            detections = detections[mask]
-            return detections
+            vehicle_ids = list(self.cfg.vehicle_class_ids)
+            out = []
+            for results in results_list:
+                detections = sv.Detections.from_ultralytics(results)
+                mask = np.isin(detections.class_id, vehicle_ids)
+                out.append(detections[mask])
+            return out
 
         except RuntimeError as exc:
             logger.error("Detection failed: %s", exc)

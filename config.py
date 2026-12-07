@@ -169,6 +169,7 @@ VEHICLE_CLASS_IDS = {2, 3, 5, 7}   # Cars, Bikes, Buses, Trucks
 DETECTION_CONF_THRESHOLD = 0.25
 DETECTION_IOU_THRESHOLD  = 0.45
 VEHICLE_DETECT_IMGSZ     = 640
+YOLO_BATCH_SIZE          = max(1, int(os.getenv("YOLO_BATCH_SIZE", "8")))
 YOLO_USE_FP16            = os.getenv("YOLO_USE_FP16", "false").lower() in ("true", "1", "yes")
 CONCURRENT_DETECTORS     = os.getenv("CONCURRENT_DETECTORS", "true").lower() in ("true", "1", "yes")
 MAX_FRAME_SIZE           = 1920   # resize cap before detection (GPU memory)
@@ -194,7 +195,7 @@ AREA_STD_THRESHOLD      = 5000.0
 DIVERSITY_RATIO_LIMIT   = 0.95
 
 # ── Job creation (Stage 5) ────────────────────────────────────────────────────
-TOP_K_FRAMES    = 15
+TOP_K_FRAMES    = int(os.getenv("TOP_K_FRAMES", "25"))
 BLUR_THRESHOLD  = 80.0   # Laplacian variance below this = too blurry/occluded
 
 # ── Plate detection (Stage 2.5) ────────────────────────────────────────────────
@@ -233,7 +234,10 @@ MIN_PLATE_AREA        = 80   # px^2
 MIN_PLATE_ASPECT_RATIO = 1.10  # allows 2-line square plates (~1.1-1.3) while rejecting extreme square/vertical artifacts
 MAX_PLATE_ASPECT_RATIO = 5.5   # filters out overly wide trim strips
 
-PLATE_PADDING        = 10   # px padding added around the matched plate box before crop/enhance
+PLATE_PADDING       = 10   # fallback px padding around matched plate box
+PLATE_PADDING_RATIO = float(os.getenv("PLATE_PADDING_RATIO", "0.08"))
+PLATE_PADDING_MIN   = int(os.getenv("PLATE_PADDING_MIN", "4"))
+PLATE_PADDING_MAX   = int(os.getenv("PLATE_PADDING_MAX", "14"))
 PLATE_UPSCALE_FACTOR = 2.0  # DEAD / UNUSED: legacy EasyOCR crop upscaling factor; TrOCR takes raw crops directly
 
 # Slide 5 panel-feedback commitment: association is by Intersection-over-Area
@@ -258,6 +262,7 @@ VEHICLE_BBOX_ASSOC_EXPAND = 0.12
 # TEMPORARY: 1 worker avoids loading 3x TrOCR checkpoints & GPU/MPS contention.
 # Revisit once decoupled CPU prep + single batched GPU worker (or option E) is in place.
 NUM_WORKERS = int(os.getenv("NUM_WORKERS", "1"))     # concurrent worker threads for crop preparation and dispatch
+TROCR_MAX_BATCH_SIZE = max(1, int(os.getenv("TROCR_MAX_BATCH_SIZE", "32")))
 TROCR_MIN_CONF_THRESHOLD = float(os.getenv("TROCR_MIN_CONF_THRESHOLD", "0.35"))  # Minimum confidence to accept a raw TrOCR candidate
 TROCR_USE_FP16 = os.getenv("TROCR_USE_FP16", "false").lower() in ("true", "1", "yes")
 

@@ -15,8 +15,8 @@ import threading
 import time
 from dataclasses import dataclass
 from enum import Enum, auto
-from queue import Queue
-from typing import List, Optional, Tuple
+from queue import Empty, Queue
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -25,6 +25,7 @@ import config as pipeline_config
 from ocr_engine.trocr_engine import TrOCRInferenceEngine
 from plate_utils import (
     clean_ocr_text,
+    extract_plate_crop,
     laplacian_sharpness,
     soft_format_indian_plate,
     plate_edge_density,
@@ -61,14 +62,22 @@ class _DiagnosticCounters:
         with self._lock:
             setattr(self, field, getattr(self, field) + 1)
 
-    def add_job_timings(self, prep_s: float, ocr_s: float, post_crop_s: float, num_crops: int) -> None:
+    def add_job_timings(
+        self,
+        prep_s: float,
+        ocr_s: float,
+        post_crop_s: float,
+        num_crops: int,
+        count_ocr_batch: bool = True,
+    ) -> None:
         with self._lock:
             self.jobs_processed += 1
             self.prep_s += prep_s
             self.ocr_s += ocr_s
             self.post_crop_s += post_crop_s
             if num_crops > 0:
-                self.ocr_batches += 1
+                if count_ocr_batch:
+                    self.ocr_batches += 1
                 self.ocr_crops += num_crops
 
     def snapshot_timings(self) -> dict:
@@ -116,7 +125,7 @@ class RecognitionResult:
     status:                   RecognitionStatus
     plate_bbox:               Optional[BBox] = None
     # Per-frame OCR readings forwarded to Stage 7 temporal fusion:
-    # tuple of (formatted_text, conf, vehicle_bbox, plate_bbox_full, frame_idx)
+    # tuple of (formatted_text, conf, vehicle_bbox, plate_bbox_full, frame_idx, char_confs)
     frame_readings:           tuple = ()
     # Raw bounding boxes for Stage 10 video rendering
     raw_detections:           tuple = ()
@@ -126,7 +135,10 @@ class RecognitionResult:
 
 @dataclass
 class WorkerConfig:
-    plate_padding:       int   = pipeline_config.PLATE_PADDING
+    plate_padding:       Optional[int] = pipeline_config.PLATE_PADDING
+    plate_padding_ratio: float = pipeline_config.PLATE_PADDING_RATIO
+    plate_padding_min:   int   = pipeline_config.PLATE_PADDING_MIN
+    plate_padding_max:   int   = pipeline_config.PLATE_PADDING_MAX
     blur_threshold:      float = pipeline_config.BLUR_THRESHOLD
     save_crops:          bool  = pipeline_config.SAVE_CROPS
     save_all_crops:      bool  = pipeline_config.SAVE_ALL_CROPS
@@ -137,6 +149,7 @@ class WorkerConfig:
     trocr_model_path:    str   = pipeline_config.TROCR_MODEL_PATH
     min_conf:            float = pipeline_config.TROCR_MIN_CONF_THRESHOLD
     use_fp16:            bool  = pipeline_config.TROCR_USE_FP16
+    max_batch_size:      int   = pipeline_config.TROCR_MAX_BATCH_SIZE
 
 
 class Worker(threading.Thread):
@@ -157,39 +170,72 @@ class Worker(threading.Thread):
 
     def run(self) -> None:
         while True:
-            job = self.job_q.get()
-            if job is None:
+            first_job = self.job_q.get()
+            if first_job is None:
                 self.job_q.task_done()
                 break
+
+            batch_items = []
+            stop_after_batch = False
+            total_crops = 0
             try:
-                result = self._process(job)
-                self.result_q.put(result)
+                first_prepared = self._prepare_job(first_job)
+                batch_items.append((first_job, first_prepared))
+                total_crops += len(first_prepared[0])
+
+                while total_crops < self.cfg.max_batch_size:
+                    try:
+                        next_job = self.job_q.get_nowait()
+                    except Empty:
+                        break
+                    if next_job is None:
+                        self.job_q.task_done()
+                        stop_after_batch = True
+                        break
+                    try:
+                        prepared = self._prepare_job(next_job)
+                        batch_items.append((next_job, prepared))
+                        total_crops += len(prepared[0])
+                    except Exception as exc:
+                        logger.error("Preparation failed job=%s track=%s: %s",
+                                     next_job.job_id, next_job.track_id, exc, exc_info=True)
+                        self.result_q.put(RecognitionResult(
+                            job_id=next_job.job_id, track_id=next_job.track_id,
+                            plate_text="", confidence=0.0, status=RecognitionStatus.FAILED,
+                        ))
+                        self.job_q.task_done()
             except Exception as exc:
-                logger.error("Processing failed job=%s track=%s: %s",
-                             job.job_id, job.track_id, exc, exc_info=True)
+                logger.error("Preparation failed job=%s track=%s: %s",
+                             first_job.job_id, first_job.track_id, exc, exc_info=True)
                 self.result_q.put(RecognitionResult(
-                    job_id=job.job_id, track_id=job.track_id,
+                    job_id=first_job.job_id, track_id=first_job.track_id,
                     plate_text="", confidence=0.0, status=RecognitionStatus.FAILED,
                 ))
-            finally:
                 self.job_q.task_done()
 
-    # ── Per-job processing ────────────────────────────────────────────────────
+            if batch_items:
+                try:
+                    for result in self._process_prepared_batch(batch_items):
+                        self.result_q.put(result)
+                except Exception as exc:
+                    logger.error("Batch processing failed (%d jobs): %s", len(batch_items), exc, exc_info=True)
+                    for job, _ in batch_items:
+                        self.result_q.put(RecognitionResult(
+                            job_id=job.job_id, track_id=job.track_id,
+                            plate_text="", confidence=0.0, status=RecognitionStatus.FAILED,
+                        ))
+                finally:
+                    for _ in batch_items:
+                        self.job_q.task_done()
 
-    def _process(self, job) -> RecognitionResult:
-        """
-        Runs track-level batched TrOCR inference across selected frames.
-        1. Filters out frames that are too blurry or have invalid crops.
-        2. Crops the plate with standard padding.
-        3. Batches all crops for the vehicle track in a single forward pass.
-        4. Validates and syntactically formats predicted plate strings.
-        5. Saves crops and context images.
-        """
+            if stop_after_batch:
+                break
+
+    # ── Per-job & cross-track batch processing ────────────────────────────────
+
+    def _prepare_job(self, job) -> Tuple[list, float]:
+        """Filter blurry/empty frames and extract plate crops for a single vehicle track."""
         valid_candidates = []  # tuples of (frame_entry, plate_crop, sharpness)
-        raw_detections: List[Tuple[BBox, Optional[BBox], int, str, float]] = []
-        frame_readings: List[Tuple[str, float, BBox, Optional[BBox], int]] = []
-        sharpness_values = []
-
         t_prep0 = time.perf_counter()
         for frame_entry in job.selected_frames:
             sharpness = (
@@ -207,7 +253,13 @@ class Worker(threading.Thread):
                 DIAG.bump("no_plate_bbox")
                 continue
 
-            plate_crop = self._crop_plate(frame_entry)
+            plate_crop = extract_plate_crop(
+                frame_entry,
+                padding=self.cfg.plate_padding,
+                padding_ratio=self.cfg.plate_padding_ratio,
+                min_padding=self.cfg.plate_padding_min,
+                max_padding=self.cfg.plate_padding_max,
+            )
             if plate_crop is None or plate_crop.size == 0:
                 DIAG.bump("crop_empty")
                 continue
@@ -218,32 +270,45 @@ class Worker(threading.Thread):
 
             valid_candidates.append((frame_entry, plate_crop, sharpness))
         prep_s = time.perf_counter() - t_prep0
+        return valid_candidates, prep_s
 
-        ocr_s = 0.0
+    def _finalize_job(
+        self,
+        job,
+        valid_candidates: list,
+        batch_predictions: Sequence[Tuple[str, float, list]],
+        prep_s: float,
+        ocr_s: float,
+        count_ocr_batch: bool,
+    ) -> RecognitionResult:
+        raw_detections: List[Tuple[BBox, Optional[BBox], int, str, float]] = []
+        frame_readings: List[Tuple[str, float, BBox, Optional[BBox], int, tuple]] = []
+        sharpness_values = []
         post_crop_s = 0.0
-        if valid_candidates:
-            # Batched TrOCR GPU inference across all crops for this track
-            crops_batch = [c for (_, c, _) in valid_candidates]
-            t_ocr0 = time.perf_counter()
-            batch_predictions = self.engine.predict_batch(crops_batch)
-            ocr_s = time.perf_counter() - t_ocr0
 
+        if valid_candidates:
             t_post0 = time.perf_counter()
             best_crop_payload = None
 
             for (frame_entry, plate_crop, sharpness), (pred_text, avg_conf, char_confs) in zip(valid_candidates, batch_predictions):
-                clean = clean_ocr_text(pred_text)
-                if clean.startswith("IND") and len(clean) > 10:
-                    clean = clean[3:]
+                raw_clean = clean_ocr_text(pred_text)
+                aligned_confs = list(char_confs) if char_confs else []
+                if raw_clean.startswith("IND") and len(raw_clean) > 10:
+                    clean = raw_clean[3:]
+                    if len(aligned_confs) == len(raw_clean):
+                        aligned_confs = aligned_confs[3:]
+                else:
+                    clean = raw_clean
 
                 formatted = soft_format_indian_plate(clean)
+                char_conf_tuple = tuple(aligned_confs) if len(aligned_confs) == len(formatted) else ()
 
                 # Plausibility gate: standard plate length >= 6 and confidence threshold
                 if len(formatted) >= 6 and avg_conf >= self.cfg.min_conf:
                     DIAG.bump("ocr_forwarded")
                     sharpness_values.append(sharpness)
                     frame_readings.append(
-                        (formatted, avg_conf, frame_entry.bbox, frame_entry.plate_bbox, frame_entry.frame_idx)
+                        (formatted, avg_conf, frame_entry.bbox, frame_entry.plate_bbox, frame_entry.frame_idx, char_conf_tuple)
                     )
                     f_text, f_conf = formatted, avg_conf
                 else:
@@ -268,12 +333,14 @@ class Worker(threading.Thread):
                 self._save_frame_crops(*best_crop_payload)
             post_crop_s = time.perf_counter() - t_post0
 
-        DIAG.add_job_timings(prep_s, ocr_s, post_crop_s, len(valid_candidates))
+        DIAG.add_job_timings(
+            prep_s, ocr_s, post_crop_s, len(valid_candidates), count_ocr_batch=count_ocr_batch
+        )
 
         if frame_readings:
             status = RecognitionStatus.SUCCESS
             best_entry = max(frame_readings, key=lambda x: x[1])
-            best_text, best_conf, _, best_bbox, _ = best_entry
+            best_text, best_conf, best_bbox = best_entry[0], best_entry[1], best_entry[3]
         else:
             status = RecognitionStatus.NO_PLATE
             best_text, best_conf, best_bbox = "", 0.0, None
@@ -292,6 +359,34 @@ class Worker(threading.Thread):
             winner_branch  = "trocr",
             avg_sharpness  = avg_sharpness,
         )
+
+    def _process_prepared_batch(self, batch_items: Sequence[Tuple[object, Tuple[list, float]]]) -> List[RecognitionResult]:
+        all_crops = [c for (_, (cands, _)) in batch_items for (_, c, _) in cands]
+        total_ocr_s = 0.0
+        all_preds: list = []
+        if all_crops:
+            t_ocr0 = time.perf_counter()
+            all_preds = self.engine.predict_batch(all_crops)
+            total_ocr_s = time.perf_counter() - t_ocr0
+
+        results: List[RecognitionResult] = []
+        offset = 0
+        batch_counted = False
+        n_crops = len(all_crops)
+        for job, (valid_candidates, prep_s) in batch_items:
+            k = len(valid_candidates)
+            preds_slice = all_preds[offset : offset + k] if k > 0 else ()
+            offset += k
+            job_ocr_s = (total_ocr_s * (k / n_crops)) if (k > 0 and n_crops > 0) else 0.0
+            count_batch = k > 0 and not batch_counted
+            if count_batch:
+                batch_counted = True
+            results.append(self._finalize_job(job, valid_candidates, preds_slice, prep_s, job_ocr_s, count_batch))
+        return results
+
+    def _process(self, job) -> RecognitionResult:
+        prepared = self._prepare_job(job)
+        return self._process_prepared_batch([(job, prepared)])[0]
 
     def _save_frame_crops(
         self,
@@ -356,32 +451,6 @@ class Worker(threading.Thread):
             os.link(src, dst)
         except OSError:
             shutil.copy2(src, dst)
-
-    # ── Cropping ─────────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _crop_plate(frame_entry) -> Optional[np.ndarray]:
-        roi = frame_entry.full_frame
-        if roi is None or roi.size == 0:
-            return None
-
-        ox, oy = frame_entry.roi_offset
-        px1, py1, px2, py2 = frame_entry.plate_bbox
-        rh, rw = roi.shape[:2]
-
-        lx1 = max(0, px1 - ox)
-        ly1 = max(0, py1 - oy)
-        lx2 = min(rw, px2 - ox)
-        ly2 = min(rh, py2 - oy)
-
-        if lx2 <= lx1 or ly2 <= ly1:
-            return None
-
-        p = pipeline_config.PLATE_PADDING
-        lx1 = max(0, lx1 - p); ly1 = max(0, ly1 - p)
-        lx2 = min(rw, lx2 + p); ly2 = min(rh, ly2 + p)
-
-        return roi[ly1:ly2, lx1:lx2].copy()
 
 
 class WorkerPoolStage:

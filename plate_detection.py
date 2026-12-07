@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import List, Tuple, Union
+from typing import List, Sequence, Tuple, Union
 
 import numpy as np
 from ultralytics import YOLO
@@ -84,29 +84,14 @@ class PlateDetectionStage:
         if self._is_pt:
             self._model.to(config.device)
 
-    def process(self, frame: np.ndarray) -> List[PlateDetection]:
-        """
-        Road-band plate detection. Crops off the top `crop_top_ratio` of the
-        frame (e.g. 1/3 sky/overhead in dashcam footage), runs detection at
-        config.PLATE_DETECT_IMGSZ, and offsets boxes back into full-frame coords.
-        """
-        y_offset = 0
-        detect_frame = frame
+    def _crop_road_band(self, frame: np.ndarray) -> Tuple[np.ndarray, int]:
         if 0.0 < self.cfg.crop_top_ratio < 0.9 and frame.shape[0] > 0:
             candidate_offset = int(round(frame.shape[0] * self.cfg.crop_top_ratio))
             if 0 < candidate_offset < frame.shape[0]:
-                y_offset = candidate_offset
-                detect_frame = frame[y_offset:, :]
+                return frame[candidate_offset:, :], candidate_offset
+        return frame, 0
 
-        infer_kwargs = {
-            "conf": self.cfg.conf_threshold,
-            "imgsz": self.cfg.imgsz,
-            "verbose": False,
-        }
-        if self._is_pt and self.cfg.use_fp16 and self.cfg.device == "cuda":
-            infer_kwargs.update(config.yolo_fp16_kwargs())
-        results = self._model(detect_frame, **infer_kwargs)[0]
-
+    def _extract_detections(self, results, y_offset: int) -> List[PlateDetection]:
         detections: List[PlateDetection] = []
         if results.boxes is None or len(results.boxes) == 0:
             return detections
@@ -118,8 +103,7 @@ class PlateDetectionStage:
             conf = float(results.boxes.conf[i])
             w = max(1, x2 - x1)
             h = max(1, y2 - y1)
-            area = w * h
-            if area < self.cfg.min_plate_area:
+            if w * h < self.cfg.min_plate_area:
                 continue
 
             aspect_ratio = w / float(h)
@@ -130,3 +114,38 @@ class PlateDetectionStage:
             detections.append(PlateDetection(bbox=(x1, y1, x2, y2), conf=conf))
 
         return detections
+
+    def process(self, frame: np.ndarray) -> List[PlateDetection]:
+        """
+        Road-band plate detection. Crops off the top `crop_top_ratio` of the
+        frame (e.g. 1/3 sky/overhead in dashcam footage), runs detection at
+        config.PLATE_DETECT_IMGSZ, and offsets boxes back into full-frame coords.
+        """
+        return self.process_batch([frame])[0]
+
+    def process_batch(self, frames: Sequence[np.ndarray]) -> List[List[PlateDetection]]:
+        """Run batched road-band plate detection across multiple frames."""
+        if not frames:
+            return []
+
+        detect_frames: List[np.ndarray] = []
+        y_offsets: List[int] = []
+        for frame in frames:
+            detect_frame, y_offset = self._crop_road_band(frame)
+            detect_frames.append(detect_frame)
+            y_offsets.append(y_offset)
+
+        infer_kwargs = {
+            "conf": self.cfg.conf_threshold,
+            "imgsz": self.cfg.imgsz,
+            "verbose": False,
+        }
+        if self._is_pt and self.cfg.use_fp16 and self.cfg.device == "cuda":
+            infer_kwargs.update(config.yolo_fp16_kwargs())
+        source = detect_frames if len(detect_frames) > 1 else detect_frames[0]
+        results_list = self._model(source, **infer_kwargs)
+
+        return [
+            self._extract_detections(results, y_offset)
+            for results, y_offset in zip(results_list, y_offsets)
+        ]

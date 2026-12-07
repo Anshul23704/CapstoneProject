@@ -126,7 +126,7 @@ def _result_consumer(
             fused_text, fused_conf, is_valid = "", 0.0, False
 
             if result.status == RecognitionStatus.SUCCESS and result.frame_readings:
-                readings_for_fusion = [(t, c) for (t, c, _vb, _pb, _fi) in result.frame_readings]
+                readings_for_fusion = [(r[0], r[1], r[5]) if len(r) > 5 else (r[0], r[1]) for r in result.frame_readings]
                 fused_text, fused_conf, is_valid = fusion.process(readings_for_fusion)
 
                 db.insert_result(
@@ -144,7 +144,8 @@ def _result_consumer(
                 )
 
                 if is_valid and fused_text:
-                    for (_t, _c, vehicle_bbox, plate_bbox_full, frame_idx) in result.frame_readings:
+                    for r in result.frame_readings:
+                        vehicle_bbox, plate_bbox_full, frame_idx = r[2], r[3], r[4]
                         if plate_bbox_full is None:
                             continue
                         row = {
@@ -388,6 +389,7 @@ def run(
             crops_dir=crops_dir,
             high_conf_crops_dir=high_conf_crops_dir,
             high_conf_threshold=config.HIGH_CONF_CROP_THRESHOLD,
+            max_batch_size=config.TROCR_MAX_BATCH_SIZE,
         ),
     )
     timings["startup_trocr_workers_s"] = round(time.perf_counter() - t0, 4)
@@ -418,16 +420,20 @@ def run(
     consumer_thread.start()
 
     ingestion = FrameIngestionStage(
-        FrameIngestionConfig(source=active_video, target_resolution=None)
+        FrameIngestionConfig(
+            source=active_video,
+            target_resolution=None,
+            prefetch_size=max(8, config.YOLO_BATCH_SIZE * 2),
+        )
     )
     timings["startup_other_s"] = round(timings["startup_other_s"] + (time.perf_counter() - t0), 4)
 
     finalized_count = 0
     logger.info("Starting pipeline on %s (outputs -> %s)", active_video, OUTPUT_DIR)
 
-    def _timed_plate_detect(f):
+    def _timed_plate_detect_batch(frames_batch):
         t_p0 = time.perf_counter()
-        dets = plate_detector.process(f)
+        dets = plate_detector.process_batch(frames_batch)
         return dets, time.perf_counter() - t_p0
 
     plate_executor = (
@@ -440,115 +446,136 @@ def run(
         with ingestion:
             total_frames = ingestion.source_frame_count
             frame_iter = iter(ingestion.frames())
+            batch_size = max(1, config.YOLO_BATCH_SIZE)
+            frames_seen_so_far = 0
+            exhausted = False
 
-            while True:
-                t_wait0 = time.perf_counter()
-                item = next(frame_iter, None)
-                timings["ingest_wait_s"] += time.perf_counter() - t_wait0
-                if item is None:
-                    break
-                frame, frame_idx, ts = item
-
-                if max_frames is not None and max_frames <= 0:
+            while not exhausted:
+                if max_frames is not None and frames_seen_so_far >= max_frames:
                     break
                 if stop_flag and stop_flag.is_set():
                     logger.info("Pipeline stop requested early.")
                     break
 
+                target_n = batch_size if max_frames is None else min(batch_size, max_frames - frames_seen_so_far)
+                batch_items = []
+                t_wait0 = time.perf_counter()
+                for _ in range(target_n):
+                    item = next(frame_iter, None)
+                    if item is None:
+                        exhausted = True
+                        break
+                    batch_items.append(item)
+                timings["ingest_wait_s"] += time.perf_counter() - t_wait0
+
+                if not batch_items:
+                    break
+
+                frames_seen_so_far += len(batch_items)
+                batch_frames = [it[0] for it in batch_items]
+
                 if plate_executor is not None:
-                    # ── Concurrent Stage 2 (vehicle+track) & Stage 2.5 (plate) ──
+                    # ── Concurrent batched Stage 2 (vehicle+track) & Stage 2.5 (plate) ──
                     t_pair0 = time.perf_counter()
-                    plate_future = plate_executor.submit(_timed_plate_detect, frame)
+                    plate_future = plate_executor.submit(_timed_plate_detect_batch, batch_frames)
                     t0 = time.perf_counter()
-                    track_map = detection_tracking.process(frame)
+                    track_maps = detection_tracking.process_batch(batch_frames)
                     timings["stage2_vehicle_track_s"] += time.perf_counter() - t0
 
-                    plate_detections, plate_dt = plate_future.result()
+                    plate_batches, plate_dt = plate_future.result()
                     timings["stage2_5_plate_detect_s"] += plate_dt
                     timings["stage2_plus_2_5_wall_s"] += time.perf_counter() - t_pair0
-                    timings["plate_detect_calls"] += 1
+                    timings["plate_detect_calls"] += len(batch_frames)
                 else:
-                    # ── Sequential fallback ────────────────────────────────────
+                    # ── Sequential batched fallback ────────────────────────────────────
                     t_pair0 = time.perf_counter()
                     t0 = time.perf_counter()
-                    track_map = detection_tracking.process(frame)
+                    track_maps = detection_tracking.process_batch(batch_frames)
                     timings["stage2_vehicle_track_s"] += time.perf_counter() - t0
 
-                    if track_map:
+                    non_empty_indices = [idx for idx, tm in enumerate(track_maps) if tm]
+                    plate_batches = [() for _ in batch_frames]
+                    if non_empty_indices:
                         t0 = time.perf_counter()
-                        plate_detections = plate_detector.process(frame)
+                        non_empty_plates = plate_detector.process_batch([batch_frames[idx] for idx in non_empty_indices])
                         timings["stage2_5_plate_detect_s"] += time.perf_counter() - t0
-                        timings["plate_detect_calls"] += 1
-                    else:
-                        plate_detections = ()
-                        timings["plate_detect_skipped"] += 1
+                        for idx, dets in zip(non_empty_indices, non_empty_plates):
+                            plate_batches[idx] = dets
+                        timings["plate_detect_calls"] += len(non_empty_indices)
+                    timings["plate_detect_skipped"] += len(batch_frames) - len(non_empty_indices)
                     timings["stage2_plus_2_5_wall_s"] += time.perf_counter() - t_pair0
 
-                # ── Stage 3: buffer per-vehicle frames, match plates by IoA ─────
-                t0 = time.perf_counter()
-                ready_buffers = buffering.update(
-                    track_map, frame, frame_idx, ts, plate_detections=plate_detections
-                )
-                timings["stage3_buffering_s"] += time.perf_counter() - t0
+                for (frame, frame_idx, ts), track_map, plate_detections in zip(batch_items, track_maps, plate_batches):
+                    if stop_flag and stop_flag.is_set():
+                        logger.info("Pipeline stop requested early.")
+                        exhausted = True
+                        break
 
-                # ── Stage 4 + 5: finalize -> dispatch async job ─────────────────
-                t0 = time.perf_counter()
-                for buf in ready_buffers:
-                    fv = finalization.process(buf)
-                    if fv is None:
-                        continue
-                    finalized_count += 1
-                    job_creator.dispatch(fv)   # non-blocking: workers pick this up
-                timings["stage4_5_finalize_dispatch_s"] += time.perf_counter() - t0
+                    # ── Stage 3: buffer per-vehicle frames, match plates by IoA ─────
+                    t0 = time.perf_counter()
+                    ready_buffers = buffering.update(
+                        track_map, frame, frame_idx, ts, plate_detections=plate_detections
+                    )
+                    timings["stage3_buffering_s"] += time.perf_counter() - t0
 
-                t0 = time.perf_counter()
-                sys.stdout.write(
-                    f"\rFrame {frame_idx + 1}/{max(total_frames, 1)} | "
-                    f"Active:{buffering.active_count} | "
-                    f"Finalized:{finalized_count} | "
-                    f"OK:{stats['fused_success']} | "
-                    f"NoPlate:{stats['no_plate']}"
-                )
-                sys.stdout.flush()
-                
-                # Write status.json for GUI (throttled to avoid synchronous disk I/O every frame)
-                if frame_idx % 10 == 0 or (total_frames > 0 and frame_idx + 1 >= total_frames):
-                    try:
-                        status_dict = {
-                            "frame_idx": frame_idx + 1,
-                            "total_frames": total_frames,
-                            "active_count": buffering.active_count,
-                            "finalized_count": finalized_count,
-                            "fused_success": stats["fused_success"],
-                            "no_plate": stats["no_plate"],
-                            "status": "running"
-                        }
-                        with open(os.path.join(OUTPUT_DIR, "status.json"), "w") as f:
-                            json.dump(status_dict, f)
-                    except Exception:
-                        pass
+                    # ── Stage 4 + 5: finalize -> dispatch async job ─────────────────
+                    t0 = time.perf_counter()
+                    for buf in ready_buffers:
+                        fv = finalization.process(buf)
+                        if fv is None:
+                            continue
+                        finalized_count += 1
+                        job_creator.dispatch(fv)   # non-blocking: workers pick this up
+                    timings["stage4_5_finalize_dispatch_s"] += time.perf_counter() - t0
 
-                if progress_callback and (frame_idx % 2 == 0 or frame_idx + 1 == total_frames):
-                    try:
-                        progress_callback({
-                            "type": "telemetry",
-                            "data": {
+                    t0 = time.perf_counter()
+                    sys.stdout.write(
+                        f"\rFrame {frame_idx + 1}/{max(total_frames, 1)} | "
+                        f"Active:{buffering.active_count} | "
+                        f"Finalized:{finalized_count} | "
+                        f"OK:{stats['fused_success']} | "
+                        f"NoPlate:{stats['no_plate']}"
+                    )
+                    sys.stdout.flush()
+
+                    # Write status.json for GUI (throttled to avoid synchronous disk I/O every frame)
+                    if frame_idx % 10 == 0 or (total_frames > 0 and frame_idx + 1 >= total_frames):
+                        try:
+                            status_dict = {
                                 "frame_idx": frame_idx + 1,
                                 "total_frames": total_frames,
-                                "fps": round(ingestion.actual_fps, 1),
                                 "active_count": buffering.active_count,
                                 "finalized_count": finalized_count,
                                 "fused_success": stats["fused_success"],
                                 "no_plate": stats["no_plate"],
-                                "status": "running",
-                                "run_id": RUN_ID,
+                                "status": "running"
                             }
-                        })
-                    except Exception:
-                        pass
-                timings["telemetry_status_io_s"] += time.perf_counter() - t0
+                            with open(os.path.join(OUTPUT_DIR, "status.json"), "w") as f:
+                                json.dump(status_dict, f)
+                        except Exception:
+                            pass
 
-                if max_frames is not None and (frame_idx + 1) >= max_frames:
+                    if progress_callback and (frame_idx % 2 == 0 or frame_idx + 1 == total_frames):
+                        try:
+                            progress_callback({
+                                "type": "telemetry",
+                                "data": {
+                                    "frame_idx": frame_idx + 1,
+                                    "total_frames": total_frames,
+                                    "fps": round(ingestion.actual_fps, 1),
+                                    "active_count": buffering.active_count,
+                                    "finalized_count": finalized_count,
+                                    "fused_success": stats["fused_success"],
+                                    "no_plate": stats["no_plate"],
+                                    "status": "running",
+                                    "run_id": RUN_ID,
+                                }
+                            })
+                        except Exception:
+                            pass
+                    timings["telemetry_status_io_s"] += time.perf_counter() - t0
+
+                if max_frames is not None and frames_seen_so_far >= max_frames:
                     logger.info("Reached max_frames=%d cap.", max_frames)
                     break
     finally:
